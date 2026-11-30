@@ -80,6 +80,8 @@ interface AppState {
   /** This month's token budget (null until loaded). */
   usage: UsageStatus | null
   refreshUsage: () => Promise<void>
+  /** Signed in by accepting an invitation or reset link: load the app for this user. */
+  adoptSession: (user: User) => Promise<void>
 
   init: () => Promise<void>
   bootstrap: () => Promise<void>
@@ -124,6 +126,10 @@ export const useApp = create<AppState>((set, get) => ({
   workspaceChoice: {},
   toast: null,
   usage: null,
+  adoptSession: async (user) => {
+    set({ user, route: { name: 'home' } })
+    await get().bootstrap()
+  },
   refreshUsage: async () => { try { set({ usage: await api.usage() }) } catch { /* keep last known */ } },
 
   init: async () => {

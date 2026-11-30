@@ -119,10 +119,16 @@ async def login(db: Database, throttle: LoginThrottle, request: Request, respons
                      "auth.login_failed", reason="organisation suspended")
         raise HTTPException(403, "Your organisation's access is suspended. Please contact your administrator.")
     audit.record(db, request, {"id": row["id"], "username": row["username"], "org_id": row["org_id"]}, "auth.login")
+    return start_session(db, request, response, row["id"])
+
+
+def start_session(db: Database, request: Request, response: Response, uid: str) -> dict:
+    """Sign `uid` in on this browser (login, or right after accepting an invitation / reset link)."""
     token = secrets.token_urlsafe(32)
-    db.create_session(_digest(token), row["id"], SESSION_TTL, ip, request.headers.get("user-agent", "")[:300])
+    ip = request.client.host if request.client else "?"
+    db.create_session(_digest(token), uid, SESSION_TTL, ip, request.headers.get("user-agent", "")[:300])
     set_cookie(request, response, token)
-    return db.get_user(row["id"])
+    return db.get_user(uid)
 
 
 def set_cookie(request: Request, response: Response, token: str) -> None:

@@ -1030,3 +1030,12 @@ input.invalid { border-color: var(--danger) !important; }
 .org-budget p { margin: 0; }
 .org-dialog .form-grid { grid-template-columns: 1fr; }
 .org-dialog .form-grid input, .org-dialog .pw-row input { width: 100%; min-width: 0; }
+
+/* Invitation & reset links */
+.modal.link-dialog { max-width: 560px; gap: 12px; }
+.link-dialog .limits-row input, .link-dialog .limits-row select { height: 34px; border: 1px solid var(--border); border-radius: 8px;
+  background: var(--surface); color: var(--text); padding: 0 10px; font: inherit; font-size: 13.5px; }
+.link-row { display: flex; gap: 8px; }
+.link-row input { flex: 1; min-width: 0; height: 34px; border: 1px solid var(--border); border-radius: 8px; background: var(--surface-2);
+  color: var(--text); padding: 0 10px; font: 12.5px var(--mono); }
+.row-end.tight { gap: 8px; margin: 0; }

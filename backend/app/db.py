@@ -344,6 +344,25 @@ CREATE TABLE IF NOT EXISTS organizations (
     created_at REAL NOT NULL,
     updated_at REAL NOT NULL
 );
+-- One-time links: invitations to join an organisation, and password resets created by an admin. Only a SHA-256
+-- of the token is stored; the link is shown once, to the admin who made it.
+CREATE TABLE IF NOT EXISTS invites (
+    token_hash TEXT PRIMARY KEY,
+    id TEXT NOT NULL UNIQUE,          -- public id, for listing and revoking
+    kind TEXT NOT NULL CHECK (kind IN ('invite', 'reset')),
+    org_id TEXT NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
+    user_id TEXT REFERENCES users(id) ON DELETE CASCADE,     -- reset: whose password
+    role TEXT NOT NULL DEFAULT 'user' CHECK (role IN ('admin', 'user')),
+    display_name TEXT,
+    note TEXT NOT NULL DEFAULT '',
+    created_by TEXT,
+    created_at REAL NOT NULL,
+    expires_at REAL NOT NULL,
+    used_at REAL,
+    used_by TEXT,
+    revoked_at REAL
+);
+CREATE INDEX IF NOT EXISTS ix_invites_org ON invites(org_id, kind);
 -- Plans an organisation's admins may assign (the catalogue itself is managed by platform admins).
 CREATE TABLE IF NOT EXISTS org_plans (
     org_id TEXT NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
@@ -545,6 +564,91 @@ class Database:
                 self._c.execute("ROLLBACK")
                 raise
         return self.get_org(oid)
+
+    # -- invitation and password-reset links -----------------------------------------
+    INVITE_COLS = ("i.id, i.kind, i.org_id, i.user_id, i.role, i.display_name, i.note, i.created_by, i.created_at, "
+                   "i.expires_at, i.used_at, i.revoked_at")
+
+    def create_invite(self, token_hash: str, kind: str, org_id: str, created_by: str, ttl_s: float, *,
+                      role: str = "user", user_id: str | None = None, display_name: str | None = None,
+                      note: str = "") -> dict:
+        iid, t = new_id(), now()
+        with self._lock:
+            self._c.execute("BEGIN")
+            try:
+                if kind == "reset":       # a new reset link replaces any unused earlier one for the same person
+                    self._c.execute("UPDATE invites SET revoked_at = ? WHERE kind = 'reset' AND user_id = ? AND "
+                                    "used_at IS NULL AND revoked_at IS NULL", (t, user_id))
+                self._c.execute("INSERT INTO invites(token_hash, id, kind, org_id, user_id, role, display_name, note, "
+                                "created_by, created_at, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                                (token_hash, iid, kind, org_id, user_id, role, display_name, note, created_by, t, t + ttl_s))
+                self._c.execute("COMMIT")
+            except BaseException:
+                self._c.execute("ROLLBACK")
+                raise
+        return self._one(f"SELECT {self.INVITE_COLS} FROM invites i WHERE i.id = ?", (iid,))
+
+    def open_invite(self, token_hash: str) -> dict | None:
+        """A usable link (unused, unrevoked, unexpired, organisation active) with its organisation's name."""
+        return self._one(f"SELECT {self.INVITE_COLS}, o.name AS org_name, u.username FROM invites i "
+                         "JOIN organizations o ON o.id = i.org_id LEFT JOIN users u ON u.id = i.user_id "
+                         "WHERE i.token_hash = ? AND i.used_at IS NULL AND i.revoked_at IS NULL AND i.expires_at > ? "
+                         "AND o.status = 'active' AND (i.kind = 'invite' OR (u.id IS NOT NULL AND u.disabled = 0))",
+                         (token_hash, now()))
+
+    def list_invites(self, org_id: str) -> list[dict]:
+        """Pending invitations of an organisation (not resets: those are one person's and short-lived)."""
+        return self._all(f"SELECT {self.INVITE_COLS}, c.display_name AS created_by_name FROM invites i "
+                         "LEFT JOIN users c ON c.id = i.created_by WHERE i.org_id = ? AND i.kind = 'invite' "
+                         "AND i.used_at IS NULL AND i.revoked_at IS NULL AND i.expires_at > ? ORDER BY i.created_at DESC",
+                         (org_id, now()))
+
+    def revoke_invite(self, iid: str, org_id: str) -> dict | None:
+        inv = self._one(f"SELECT {self.INVITE_COLS} FROM invites i WHERE i.id = ? AND i.org_id = ? AND i.used_at IS NULL "
+                        "AND i.revoked_at IS NULL", (iid, org_id))
+        if inv:
+            self._exec("UPDATE invites SET revoked_at = ? WHERE id = ?", (now(), iid))
+        return inv
+
+    def accept_invite(self, token_hash: str, password_hash: str, username: str | None = None,
+                      display_name: str | None = None) -> tuple[str, dict | None]:
+        """Use a link, atomically: ("ok", user), ("invalid", None) or ("username_taken", None).
+
+        invite: creates the user in the link's organisation with its role. reset: sets the password and ends the
+        person's sessions. In one IMMEDIATE transaction, so a link works exactly once, even for simultaneous clicks."""
+        t = now()
+        with self._lock:
+            self._c.execute("BEGIN IMMEDIATE")
+            try:
+                inv = self._c.execute(
+                    "SELECT i.* FROM invites i JOIN organizations o ON o.id = i.org_id WHERE i.token_hash = ? AND "
+                    "i.used_at IS NULL AND i.revoked_at IS NULL AND i.expires_at > ? AND o.status = 'active'",
+                    (token_hash, t)).fetchone()
+                if not inv:
+                    self._c.execute("ROLLBACK")
+                    return "invalid", None
+                if inv["kind"] == "invite":
+                    if self._c.execute("SELECT 1 FROM users WHERE username = ?", (username,)).fetchone():
+                        self._c.execute("ROLLBACK")
+                        return "username_taken", None
+                    uid = new_id()
+                    self._c.execute("INSERT INTO users(id, username, display_name, password_hash, role, created_at, "
+                                    "org_id) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                                    (uid, username, display_name or inv["display_name"] or username, password_hash,
+                                     inv["role"], t, inv["org_id"]))
+                else:
+                    uid = inv["user_id"]
+                    if not self._c.execute("UPDATE users SET password_hash = ? WHERE id = ? AND disabled = 0",
+                                           (password_hash, uid)).rowcount:
+                        self._c.execute("ROLLBACK")
+                        return "invalid", None
+                    self._c.execute("DELETE FROM sessions WHERE user_id = ?", (uid,))
+                self._c.execute("UPDATE invites SET used_at = ?, used_by = ? WHERE token_hash = ?", (t, uid, token_hash))
+                self._c.execute("COMMIT")
+            except BaseException:
+                self._c.execute("ROLLBACK")
+                raise
+        return "ok", self.get_user(uid)
 
     def delete_org_sessions(self, oid: str) -> None:
         self._exec("DELETE FROM sessions WHERE user_id IN (SELECT id FROM users WHERE org_id = ?)", (oid,))

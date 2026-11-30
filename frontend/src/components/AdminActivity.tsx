@@ -62,6 +62,11 @@ function describe(e: ActivityEntry): { text: string; details: string[]; alert?: 
     case 'org.updated': return { text: `changed organisation ${t}`, details: changesText(d.changes) }
     case 'org.suspended': return { text: `suspended organisation ${t}`, alert: true, details: [] }
     case 'org.reactivated': return { text: `reactivated organisation ${t}`, details: [] }
+    case 'invite.created': return { text: `created an invitation for ${t}`, details: [`role: ${d.role}`] }
+    case 'invite.revoked': return { text: `revoked the invitation for ${t}`, details: [] }
+    case 'user.joined': return { text: `joined from an invitation`, details: [`role: ${d.role}`] }
+    case 'user.reset_link_created': return { text: `created a password reset link for ${t}`, details: [] }
+    case 'auth.password_reset': return { text: 'set a new password from a reset link', details: [] }
     case 'api_key.revoked': return { text: `revoked API key ${t}`, details: d.prefix ? [`${d.prefix}…`] : [] }
     case 'connector.created': return {
       text: `added connector ${t}`,

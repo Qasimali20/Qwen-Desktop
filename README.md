@@ -280,6 +280,23 @@ Private things (chats, personal skills and shortcuts, API keys) stay private to 
   `org_id NULL`, which only platform admins see. Inside a customer's log, the operator appears as "Platform
   administrator".
 
+### Invitations and password resets — `routers/invites.py`
+
+Admins never handle anyone's password. *Invite people* (Admin → Users) creates a one-time link,
+`/join/<token>`, valid for 7 days with a chosen role. The admin sends it over any channel, and the person
+picks their username and password and is signed in. The key button on a user creates a `/reset/<token>`
+link, valid for 24 hours, which sets a new password and ends that person's other sessions.
+
+- Only a SHA-256 of each token is stored, and the link is shown once to the admin who made it.
+- Accepting is one `IMMEDIATE` transaction, so a link works exactly once even with simultaneous clicks.
+- A taken username leaves the link usable.
+- Links can be revoked. A newer reset link replaces an older one. Links stop working while the
+  organisation is suspended, and reset links for disabled users don't work.
+- Invalid tokens count towards the per-IP login throttle.
+- No email server is needed. Links use the address the admin is on, so admins should create them from
+  the HTTPS address.
+- *Add user* (setting a password directly) remains available, e.g. for the platform's first admin.
+
 ### Token caps — `usage.py`
 
 Every model call made for a user is appended to `usage_ledger`: chat replies (each round of the tool loop),
@@ -524,7 +541,7 @@ Files live beside the database in `data/`:
 ## HTTP API
 
 All `/api` routes need a session cookie, and `/api/admin/*` needs the admin role. `/v1` needs an API key
-(`Authorization: Bearer qd-…` or `x-api-key`). There are 97 routes. Admins can browse the full schema at
+(`Authorization: Bearer qd-…` or `x-api-key`). There are 103 routes. Admins can browse the full schema at
 `/api/admin/docs` (platform admins; Swagger UI, raw schema at `/api/admin/openapi.json`). It is not public.
 
 | Area | Routes |
@@ -540,6 +557,7 @@ All `/api` routes need a session cookie, and `/api/admin/*` needs the admin role
 | Connectors | `GET /api/connectors` · admin CRUD on `/api/admin/connectors` and `POST …/{sid}/refresh` |
 | Keys | `GET/POST /api/keys` · `DELETE /api/keys/{kid}` · admin `GET/DELETE /api/admin/keys` |
 | Admin | `/api/admin/users` CRUD · `GET /api/admin/usage`, `/activity`, `/health` |
+| Invitations | Admin: `POST/GET /api/admin/invites`, `DELETE /api/admin/invites/{id}`, `POST /api/admin/users/{uid}/reset-link` · public: `GET /api/invites/{token}`, `POST /api/invites/{token}/accept` |
 | Plans and caps | `GET /api/usage` (own status) · `GET /api/admin/plans` (the organisation's plans) · `PUT /api/admin/users/{uid}/limits` · `POST /api/admin/users/{uid}/grants` |
 | Platform | `/api/platform/orgs` (list, create with first admin, update/suspend) · CRUD on `/api/platform/plans` · `GET /api/platform/health`, `/activity` |
 | Voice | `POST /api/transcribe`, `/api/speak` |
@@ -627,6 +645,10 @@ cd frontend
 npx tsc -b && npx oxlint src && npm run build      # type-check, lint, build
 ```
 
+**CI** (`.github/workflows/ci.yml`) runs on every push and pull request:
+- backend: `uv sync --locked`, `ruff check --select E9,F` (syntax errors, undefined names, unused code), pytest
+- frontend: `npm ci`, `tsc -b`, oxlint, `npm run build`
+
 **Testing against real data without touching it:** copy the database with SQLite's `.backup`, point a
 second config's `server.data_dir` at the copy, and run another instance:
 
@@ -679,14 +701,17 @@ Create temporary accounts for tests and delete them afterwards.
 - **MCP:** remote HTTP/SSE servers only. Local (stdio) servers and OAuth sign-in are not supported.
 - **Qwen3 Coder on spark-4** is started by a script, not a systemd unit, so it does not come back after a reboot.
 - **Backups** are stored on the same disk as the app.
-- **Tests and CI:** backend tests cover the secret scanner, conversation summaries, repository auto-sync,
-  credential encryption, file serving and token caps. There is no frontend test suite and no CI yet.
+- **Tests:**
+  - Backend tests cover the secret scanner, conversation summaries, repository auto-sync, credential
+    encryption, file serving, token caps, tenant isolation and invitation links.
+  - CI runs them on every push.
+  - There is no frontend test suite; UI flows are checked with scripted browser runs.
 - **Organisations:**
   - Connector short names (`mcp_servers.name`) are unique across all organisations, because they're a
     column-level `UNIQUE`.
   - Organisations can be suspended but not deleted yet.
-  - There are no self-service sign-up or email invitations; organisations and their first admin are
-    created in the platform console. There is no frontend test suite and no CI yet.
+  - There is no self-service sign-up; organisations and their first admin are created in the platform
+    console, and members join by invitation link. There is no frontend test suite and no CI yet.
 - **PDF generation:** some fonts render ₹ as a box in bold text, and very long table cells can
   overflow the page. The quality depends on the code the model writes.
 

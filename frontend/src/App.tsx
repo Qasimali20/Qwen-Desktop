@@ -8,6 +8,7 @@ import { ArtifactPanel } from './components/ArtifactPanel'
 import { ChatView } from './components/ChatView'
 import { DeveloperView } from './components/Developer'
 import { Login } from './components/Login'
+import { AcceptLink } from './components/AcceptLink'
 import { ProjectsView, ProjectView } from './components/Projects'
 import { SettingsDialog } from './components/SettingsDialog'
 import { SharedView } from './components/Share'
@@ -50,6 +51,9 @@ export function App() {
   useEffect(() => { if (user === null) useChat.getState().reset() }, [user])
 
   if (fatal) return <div className="fatal">Cannot reach the Qwen Desktop API: {fatal}</div>
+  // Invitation and password-reset links work whether or not someone is signed in in this browser.
+  const link = /^\/(?:join|reset)\/([A-Za-z0-9_-]{20,})\/?$/.exec(location.pathname)
+  if (ready && link) return <><AcceptLink token={link[1]} />{toast && <div className="toast">{toast}</div>}</>
   if (ready && user === null) return <><Login />{toast && <div className="toast">{toast}</div>}</>
   if (!ready || !config) return <div className="boot"><LogoMark className="logo-pulse" /></div>
 

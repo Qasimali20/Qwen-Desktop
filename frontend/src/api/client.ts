@@ -1,5 +1,5 @@
 import type {
-  ActivityEntry, AdminConnector, HealthReport, Org, Plan, UsageStatus, AdminUser, ApiKey, AppConfig, Connector, Attachment, Conversation, ConversationSummary, Project, ProjectDetail, PromptShortcut,
+  ActivityEntry, AdminConnector, HealthReport, Invite, LinkInfo, Org, Plan, UsageStatus, AdminUser, ApiKey, AppConfig, Connector, Attachment, Conversation, ConversationSummary, Project, ProjectDetail, PromptShortcut,
   PushInfo, Repo, RepoFile, ShareLink, SharedChat, Skill, StreamEvent, Workspace, WorkspaceChanges, TeamAccess, Usage, User, UserSettings,
 } from './types'
 
@@ -50,6 +50,10 @@ export const api = {
       req<User>(`/admin/users/${id}`, json('PATCH', body)),
     deleteUser: (id: string) => req<void>(`/admin/users/${id}`, { method: 'DELETE' }),
     usage: (days: number) => req<Usage>(`/admin/usage?days=${days}`),
+    invites: () => req<Invite[]>('/admin/invites'),
+    createInvite: (body: { role: 'admin' | 'user'; display_name?: string; note?: string }) => req<Invite>('/admin/invites', json('POST', body)),
+    revokeInvite: (id: string) => req<void>(`/admin/invites/${id}`, { method: 'DELETE' }),
+    resetLink: (uid: string) => req<Invite>(`/admin/users/${uid}/reset-link`, { method: 'POST' }),
     /** Plans this organisation may assign (with its own user counts). */
     plans: () => req<Plan[]>('/admin/plans'),
     setLimits: (uid: string, body: { plan_id: string | null; token_limit: number | null }) =>
@@ -68,6 +72,11 @@ export const api = {
   },
 
   usage: () => req<UsageStatus>('/usage'),
+  invites: {
+    view: (token: string) => req<LinkInfo>(`/invites/${encodeURIComponent(token)}`),
+    accept: (token: string, body: { password: string; username?: string; display_name?: string }) =>
+      req<User>(`/invites/${encodeURIComponent(token)}/accept`, json('POST', body)),
+  },
   platform: {
     orgs: () => req<Org[]>('/platform/orgs'),
     createOrg: (body: { name: string; token_budget: number | null; plan_ids: string[]; default_plan_id: string;

@@ -1,0 +1,54 @@
+# Runs on every push and pull request: the backend test suite and lint, and the frontend type-check, lint and
+# production build. Nothing here needs the model fleet, Docker or a database: tests use temporary SQLite files.
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  backend:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: backend
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+          cache-dependency-glob: backend/uv.lock
+      - name: Install (exactly what uv.lock pins)
+        run: uv sync --locked
+      - name: Lint (syntax errors, undefined names, unused imports and variables)
+        run: uvx ruff check app tests --select E9,F
+      - name: Tests
+        run: uv run --with pytest pytest -q tests
+
+  frontend:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - name: Install (exactly what package-lock.json pins)
+        run: npm ci
+      - name: Type-check
+        run: npx tsc -b
+      - name: Lint
+        run: npx oxlint src
+      - name: Build
+        run: npm run build

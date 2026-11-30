@@ -245,6 +245,29 @@ export interface User {
   org?: { id: string; name: string } | null
 }
 
+/** What an invitation / reset link shows before it is used. */
+export interface LinkInfo {
+  kind: 'invite' | 'reset'
+  org_name: string
+  role: 'admin' | 'user'
+  display_name: string | null
+  username: string | null     // reset: whose password
+  expires_at: number
+}
+
+/** A pending invitation (admin view); `token` only in the response that created it. */
+export interface Invite {
+  id: string
+  kind: 'invite' | 'reset'
+  role: 'admin' | 'user'
+  display_name: string | null
+  note: string
+  created_by_name?: string | null
+  created_at: number
+  expires_at: number
+  token?: string
+}
+
 /** A customer organisation (platform console). */
 export interface Org {
   id: string

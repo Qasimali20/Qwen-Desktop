@@ -1,11 +1,12 @@
 import { useCallback, useEffect, useState } from 'react'
-import { Gauge, KeyRound, Loader2, Plus, ShieldCheck, Trash2, UserX, UserCheck } from 'lucide-react'
+import { Gauge, KeyRound, Link2, Loader2, Plus, ShieldCheck, Trash2, UserX, UserCheck } from 'lucide-react'
 import { api } from '../api/client'
-import type { AdminUser, ApiKey, Usage } from '../api/types'
+import type { AdminUser, ApiKey, Invite, Usage } from '../api/types'
 import { useApp } from '../store/app'
 import { ActivityTab } from './AdminActivity'
 import { ConnectorsTab } from './AdminConnectors'
 import { LimitsDialog, OrgTab } from './AdminPlans'
+import { InviteDialog, LinkResult, PendingInvites } from './AdminInvites'
 import { usageLine } from '../lib/usage'
 import { UsageBar } from './UsageMeter'
 
@@ -63,6 +64,9 @@ function UsersTab({ users, reload }: { users: AdminUser[]; reload: () => void })
   const { user: me, notify, refreshUsage } = useApp()
   const [creating, setCreating] = useState(false)
   const [limitsFor, setLimitsFor] = useState<AdminUser | null>(null)
+  const [inviting, setInviting] = useState(false)
+  const [invitesVersion, setInvitesVersion] = useState(0)
+  const [resetFor, setResetFor] = useState<{ user: AdminUser; inv: Invite } | null>(null)
 
   const act = async (fn: () => Promise<unknown>, msg?: string) => {
     try { await fn(); if (msg) notify(msg); reload() } catch (e) { notify((e as Error).message) }
@@ -72,7 +76,11 @@ function UsersTab({ users, reload }: { users: AdminUser[]; reload: () => void })
     <>
       <div className="section-head">
         <h3>{users.length} users</h3>
-        {!creating && <button className="btn primary sm" onClick={() => setCreating(true)}><Plus size={14} /> Add user</button>}
+        <div className="row-end tight">
+          {!creating && <button className="btn ghost sm" onClick={() => setCreating(true)} title="Create an account and set its password yourself">
+            <Plus size={14} /> Add user</button>}
+          <button className="btn primary sm" onClick={() => setInviting(true)}><Link2 size={14} /> Invite people</button>
+        </div>
       </div>
       {creating && <NewUserForm onDone={() => { setCreating(false); reload() }} />}
       <div className="table-wrap admin-table">
@@ -98,9 +106,8 @@ function UsersTab({ users, reload }: { users: AdminUser[]; reload: () => void })
                   <td className="muted">{ago(u.last_seen_at ?? u.last_login_at)}</td>
                   <td className="row-actions">
                     <button className="icon-btn sm" title="Token limit" onClick={() => setLimitsFor(u)}><Gauge size={14} /></button>
-                    <button className="icon-btn sm" title="Reset password" onClick={() => {
-                      const pw = prompt(`New password for ${u.username} (min 8 characters):`)
-                      if (pw) void act(() => api.admin.updateUser(u.id, { password: pw }), 'Password reset; their sessions were signed out.')
+                    <button className="icon-btn sm" title="Password reset link" disabled={!!u.disabled} onClick={async () => {
+                      try { setResetFor({ user: u, inv: await api.admin.resetLink(u.id) }) } catch (e) { notify((e as Error).message) }
                     }}><KeyRound size={14} /></button>
                     {!self && (
                       <>
@@ -126,6 +133,9 @@ function UsersTab({ users, reload }: { users: AdminUser[]; reload: () => void })
           </tbody>
         </table>
       </div>
+      <PendingInvites version={invitesVersion} />
+      {inviting && <InviteDialog onClose={(created) => { setInviting(false); if (created) setInvitesVersion((v) => v + 1) }} />}
+      {resetFor && <LinkResult inv={resetFor.inv} who={resetFor.user.display_name} onClose={() => setResetFor(null)} />}
       {limitsFor && <LimitsDialog user={limitsFor} onClose={(changed) => {
         setLimitsFor(null)
         if (changed) { reload(); if (limitsFor.id === me?.id) void refreshUsage() }
