@@ -8,6 +8,7 @@ from ..auth import User
 from ..chat import ChatOptions, sse
 from ..prompts import snapshot
 from ..state import S, public_attachment
+from ..usage import CapExceeded
 
 router = APIRouter(prefix="/api/conversations", tags=["conversations"])
 
@@ -106,6 +107,10 @@ def delete_conversation(cid: str, user: User, s: S):
 @router.post("/{cid}/messages")
 async def send_message(cid: str, body: SendIn, user: User, s: S):
     conv = s.conversation(cid, user)
+    try:
+        s.usage.check(user["id"])
+    except CapExceeded as e:
+        raise HTTPException(403, str(e)) from None
     s.own_attachments(body.attachment_ids, user)
     msgs = s.db.messages(cid)
 

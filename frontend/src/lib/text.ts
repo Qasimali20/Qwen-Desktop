@@ -22,6 +22,17 @@ export function formatBytes(n: number) {
   return `${(n / 1024 ** 2).toFixed(1)} MB`
 }
 
+/** 950 · 12.5k · 340k · 1.2M · 3.4B */
+export function formatTokens(n: number): string {
+  if (n < 1000) return String(n)
+  if (n < 1e6) return `${(n / 1e3).toFixed(n < 1e4 ? 1 : 0).replace(/\.0$/, '')}k`
+  if (n < 1e9) return `${(n / 1e6).toFixed(n < 1e7 ? 2 : 1).replace(/\.?0+$/, '')}M`
+  return `${(n / 1e9).toFixed(2).replace(/\.?0+$/, '')}B`
+}
+
+/** "1 Dec" */
+export const shortDate = (ts: number) => new Date(ts * 1000).toLocaleDateString(undefined, { day: 'numeric', month: 'short' })
+
 /** "just now", "4 min ago", "3 h ago", "2 days ago" */
 export function timeAgo(ts: number): string {
   const s = Date.now() / 1000 - ts

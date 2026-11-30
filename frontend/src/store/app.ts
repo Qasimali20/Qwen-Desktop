@@ -1,6 +1,6 @@
 import { create } from 'zustand'
 import { api, ApiError, setUnauthorizedHandler } from '../api/client'
-import type { AppConfig, Connector, ConversationSummary, Project, PromptShortcut, Skill, User, UserSettings } from '../api/types'
+import type { AppConfig, Connector, ConversationSummary, Project, PromptShortcut, Skill, UsageStatus, User, UserSettings } from '../api/types'
 
 export type Route =
   | { name: 'home'; projectId?: string }
@@ -74,6 +74,9 @@ interface AppState {
   workspaceChoice: WorkspaceChoice
   chooseWorkspace: (projectId: string, workspaceId: string | null) => void
   toast: string | null
+  /** This month's token budget (null until loaded). */
+  usage: UsageStatus | null
+  refreshUsage: () => Promise<void>
 
   init: () => Promise<void>
   bootstrap: () => Promise<void>
@@ -117,6 +120,8 @@ export const useApp = create<AppState>((set, get) => ({
   codeView: null,
   workspaceChoice: {},
   toast: null,
+  usage: null,
+  refreshUsage: async () => { try { set({ usage: await api.usage() }) } catch { /* keep last known */ } },
 
   init: async () => {
     window.addEventListener('popstate', () => set({ route: parseRoute(location.pathname), artifact: null }))
@@ -134,10 +139,11 @@ export const useApp = create<AppState>((set, get) => ({
 
   /** Load everything that belongs to the signed-in user. */
   bootstrap: async () => {
-    const [config, settings, conversations, projects, prompts, skills, connectors] = await Promise.all([
+    const [config, settings, conversations, projects, prompts, skills, connectors, usage] = await Promise.all([
       api.config(), api.settings(), api.conversations(), api.projects(), api.prompts(), api.skills(), api.connectors(),
+      api.usage(),
     ])
-    set({ config, settings, conversations, projects, prompts, skills, connectors })
+    set({ config, settings, conversations, projects, prompts, skills, connectors, usage })
     // Model availability changes as sparks come and go.
     clearInterval(refreshTimer)
     refreshTimer = window.setInterval(() => void get().refreshConfig(), 30_000)
@@ -152,7 +158,7 @@ export const useApp = create<AppState>((set, get) => ({
   signOut: async () => {
     clearInterval(refreshTimer)
     try { await api.logout() } finally {
-      set({ user: null, conversations: [], projects: [], prompts: [], skills: [], connectors: [], settings: {}, artifact: null, config: null })
+      set({ user: null, conversations: [], projects: [], prompts: [], skills: [], connectors: [], settings: {}, artifact: null, config: null, usage: null })
       get().navigate({ name: 'home' }, true)
     }
   },

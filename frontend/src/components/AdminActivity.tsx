@@ -2,21 +2,24 @@ import { useCallback, useEffect, useState } from 'react'
 import { AlertTriangle, Loader2, Search } from 'lucide-react'
 import { api } from '../api/client'
 import type { ActivityEntry } from '../api/types'
+import { formatTokens } from '../lib/text'
 import { useApp } from '../store/app'
 
 const CATEGORIES: { id: string; label: string }[] = [
   { id: '', label: 'Everything' },
   { id: 'auth', label: 'Sign-ins' },
   { id: 'user', label: 'Users' },
+  { id: 'plan', label: 'Plans' },
   { id: 'api_key', label: 'API keys' },
   { id: 'connector', label: 'Connectors' },
   { id: 'skill', label: 'Team skills' },
   { id: 'shortcut', label: 'Team shortcuts' },
 ]
 
-const FIELD: Record<string, string> = { display_name: 'name', disabled: 'disabled', role: 'role', label: 'name', url: 'URL', transport: 'transport', enabled: 'enabled', description: 'description' }
+const FIELD: Record<string, string> = { monthly_tokens: 'monthly tokens', token_limit: 'personal limit', plan: 'plan', is_default: 'default', display_name: 'name', disabled: 'disabled', role: 'role', label: 'name', url: 'URL', transport: 'transport', enabled: 'enabled', description: 'description' }
 
-const fmtVal = (v: unknown) => (typeof v === 'boolean' ? (v ? 'yes' : 'no') : String(v ?? '—'))
+const fmtVal = (v: unknown) => (typeof v === 'boolean' ? (v ? 'yes' : 'no') : v === -1 ? 'unlimited' : v === null || v === undefined ? '—'
+  : typeof v === 'number' ? formatTokens(v) : String(v))
 
 function changesText(changes: unknown): string[] {
   if (!changes || typeof changes !== 'object') return []
@@ -41,6 +44,18 @@ function describe(e: ActivityEntry): { text: string; details: string[]; alert?: 
     case 'user.deleted': return {
       text: `deleted user ${t}`, alert: true,
       details: [`${d.display_name ?? ''} · ${d.role ?? ''}`, `${d.chats ?? 0} chats and ${d.projects ?? 0} projects removed`],
+    }
+    case 'user.limits_changed': return { text: `changed the token limit of ${t}`, details: changesText(d.changes) }
+    case 'user.tokens_granted': return {
+      text: `added ${formatTokens(Number(d.tokens ?? 0))} tokens for ${t}`, details: [`for ${d.period}`, ...(d.note ? [String(d.note)] : [])],
+    }
+    case 'plan.created': return {
+      text: `created plan ${t}`,
+      details: [d.monthly_tokens == null ? 'unlimited' : `${formatTokens(Number(d.monthly_tokens))} tokens / month`, ...(d.default ? ['default plan'] : [])],
+    }
+    case 'plan.updated': return { text: `changed plan ${t}`, details: changesText(d.changes) }
+    case 'plan.deleted': return {
+      text: `deleted plan ${t}`, alert: true, details: d.users_moved_to_default ? [`${d.users_moved_to_default} user(s) moved to the default plan`] : [],
     }
     case 'api_key.revoked': return { text: `revoked API key ${t}`, details: d.prefix ? [`${d.prefix}…`] : [] }
     case 'connector.created': return {

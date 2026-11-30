@@ -21,6 +21,7 @@ from typing import Any
 
 from .config import ChatModel
 from .llm import LLMClient, LLMError
+from .usage import Bill
 
 log = logging.getLogger(__name__)
 
@@ -164,7 +165,7 @@ def pieces(lines: Sequence[str], max_chars: int) -> list[str]:
 
 # ---------------------------------------------------------------- summarising
 async def summarize(llm: LLMClient, model: ChatModel, previous: str | None, lines: Sequence[str],
-                    max_tokens: int) -> str | None:
+                    max_tokens: int, bill: Bill | None = None) -> str | None:
     """Fold `lines` into `previous`, piece by piece. Returns the new summary, or None if the model failed."""
     max_chars = int((model.context - max_tokens - 1500) * PIECE_SHARE) * 3   # ~3 chars per token
     if max_chars < 2000:
@@ -175,7 +176,7 @@ async def summarize(llm: LLMClient, model: ChatModel, previous: str | None, line
         try:
             out = await llm.complete(model, [{"role": "system", "content": system},
                                              {"role": "user", "content": USER.format(previous=text, transcript=piece)}],
-                                     max_tokens=max_tokens, temperature=0.2)
+                                     max_tokens=max_tokens, temperature=0.2, bill=bill)
         except (LLMError, KeyError, ValueError):   # unreachable, refused, or a malformed reply
             log.warning("summarising with %s failed", model.id, exc_info=True)
             return None

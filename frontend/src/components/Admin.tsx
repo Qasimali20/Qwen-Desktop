@@ -1,11 +1,14 @@
-import { useCallback, useEffect, useMemo, useState } from 'react'
-import { KeyRound, Loader2, Plus, ShieldCheck, Trash2, UserX, UserCheck } from 'lucide-react'
+import { useCallback, useEffect, useState } from 'react'
+import { Gauge, KeyRound, Loader2, Plus, ShieldCheck, Trash2, UserX, UserCheck } from 'lucide-react'
 import { api } from '../api/client'
 import type { AdminUser, ApiKey, Usage } from '../api/types'
 import { useApp } from '../store/app'
 import { ActivityTab } from './AdminActivity'
 import { ConnectorsTab } from './AdminConnectors'
 import { HealthTab } from './AdminHealth'
+import { LimitsDialog, PlansTab } from './AdminPlans'
+import { usageLine } from '../lib/usage'
+import { UsageBar } from './UsageMeter'
 
 const fmt = (n: number) => (n >= 1e6 ? `${(n / 1e6).toFixed(1)}M` : n >= 1e3 ? `${(n / 1e3).toFixed(1)}k` : `${n}`)
 
@@ -57,10 +60,10 @@ function NewUserForm({ onDone }: { onDone: () => void }) {
   )
 }
 
-function UsersTab({ users, usage, reload }: { users: AdminUser[]; usage: Usage | null; reload: () => void }) {
-  const { user: me, notify } = useApp()
+function UsersTab({ users, reload }: { users: AdminUser[]; reload: () => void }) {
+  const { user: me, notify, refreshUsage } = useApp()
   const [creating, setCreating] = useState(false)
-  const byUser = useMemo(() => new Map(usage?.by_user.map((u) => [u.user_id, u])), [usage])
+  const [limitsFor, setLimitsFor] = useState<AdminUser | null>(null)
 
   const act = async (fn: () => Promise<unknown>, msg?: string) => {
     try { await fn(); if (msg) notify(msg); reload() } catch (e) { notify((e as Error).message) }
@@ -76,11 +79,10 @@ function UsersTab({ users, usage, reload }: { users: AdminUser[]; usage: Usage |
       <div className="table-wrap admin-table">
         <table>
           <thead>
-            <tr><th>User</th><th>Role</th><th>Status</th><th>Chats</th><th>Tokens ({usage?.days ?? 30}d)</th><th>Last active</th><th /></tr>
+            <tr><th>User</th><th>Role</th><th>Status</th><th>Chats</th><th>Tokens this month</th><th>Last active</th><th /></tr>
           </thead>
           <tbody>
             {users.map((u) => {
-              const t = byUser.get(u.id)
               const self = u.id === me?.id
               return (
                 <tr key={u.id} className={u.disabled ? 'dim' : ''}>
@@ -89,9 +91,14 @@ function UsersTab({ users, usage, reload }: { users: AdminUser[]; usage: Usage |
                   <td>{u.role === 'admin' ? <span className="badge accent"><ShieldCheck size={12} /> Admin</span> : <span className="badge">User</span>}</td>
                   <td>{u.disabled ? <span className="badge danger">Disabled</span> : <span className="badge ok">Active</span>}</td>
                   <td>{u.chat_count}</td>
-                  <td>{t ? `${fmt(t.prompt_tokens)} in · ${fmt(t.completion_tokens)} out` : '—'}</td>
+                  <td className="usage-cell" title={u.usage.plan ? `Plan: ${u.usage.plan.name}` : undefined}>
+                    {u.usage.limit !== null && <UsageBar u={u.usage} compact />}
+                    <span className={u.usage.state !== 'ok' ? `usage-${u.usage.state}` : ''}>{usageLine(u.usage)}</span>
+                    <span className="muted small">{u.token_limit === null ? u.usage.plan?.name : 'Personal limit'}</span>
+                  </td>
                   <td className="muted">{ago(u.last_seen_at ?? u.last_login_at)}</td>
                   <td className="row-actions">
+                    <button className="icon-btn sm" title="Token limit" onClick={() => setLimitsFor(u)}><Gauge size={14} /></button>
                     <button className="icon-btn sm" title="Reset password" onClick={() => {
                       const pw = prompt(`New password for ${u.username} (min 8 characters):`)
                       if (pw) void act(() => api.admin.updateUser(u.id, { password: pw }), 'Password reset; their sessions were signed out.')
@@ -120,6 +127,10 @@ function UsersTab({ users, usage, reload }: { users: AdminUser[]; usage: Usage |
           </tbody>
         </table>
       </div>
+      {limitsFor && <LimitsDialog user={limitsFor} onClose={(changed) => {
+        setLimitsFor(null)
+        if (changed) { reload(); if (limitsFor.id === me?.id) void refreshUsage() }
+      }} />}
     </>
   )
 }
@@ -143,7 +154,7 @@ function UsageTab({ usage, users, days, setDays }: { usage: Usage | null; users:
         </select>
       </div>
       <div className="stat-row">
-        <div className="card stat"><span>Replies</span><strong>{fmt(total.replies)}</strong></div>
+        <div className="card stat"><span>Model calls</span><strong>{fmt(total.replies)}</strong></div>
         <div className="card stat"><span>Input tokens</span><strong>{fmt(total.prompt)}</strong></div>
         <div className="card stat"><span>Output tokens</span><strong>{fmt(total.completion)}</strong></div>
         <div className="card stat"><span>Active users</span><strong>{usage.by_user.length}</strong></div>
@@ -244,7 +255,7 @@ function KeysTab() {
 
 export function AdminView() {
   const { user, navigate } = useApp()
-  const [tab, setTab] = useState<'users' | 'health' | 'usage' | 'keys' | 'connectors' | 'activity'>('users')
+  const [tab, setTab] = useState<'users' | 'plans' | 'health' | 'usage' | 'keys' | 'connectors' | 'activity'>('users')
   const [users, setUsers] = useState<AdminUser[]>([])
   const [usage, setUsage] = useState<Usage | null>(null)
   const [days, setDays] = useState(30)
@@ -265,13 +276,15 @@ export function AdminView() {
         <div className="page-head"><h1>Admin</h1></div>
         <div className="tabs">
           <button className={tab === 'users' ? 'on' : ''} onClick={() => setTab('users')}>Users</button>
+          <button className={tab === 'plans' ? 'on' : ''} onClick={() => setTab('plans')}>Plans</button>
           <button className={tab === 'health' ? 'on' : ''} onClick={() => setTab('health')}>Health</button>
           <button className={tab === 'usage' ? 'on' : ''} onClick={() => setTab('usage')}>Usage</button>
           <button className={tab === 'keys' ? 'on' : ''} onClick={() => setTab('keys')}>API keys</button>
           <button className={tab === 'connectors' ? 'on' : ''} onClick={() => setTab('connectors')}>Connectors</button>
           <button className={tab === 'activity' ? 'on' : ''} onClick={() => setTab('activity')}>Activity</button>
         </div>
-        {tab === 'users' && <UsersTab users={users} usage={usage} reload={reload} />}
+        {tab === 'users' && <UsersTab users={users} reload={reload} />}
+        {tab === 'plans' && <PlansTab />}
         {tab === 'health' && <HealthTab />}
         {tab === 'usage' && <UsageTab usage={usage} users={users} days={days} setDays={setDays} />}
         {tab === 'keys' && <KeysTab />}

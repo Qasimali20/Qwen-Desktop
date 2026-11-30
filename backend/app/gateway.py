@@ -33,6 +33,7 @@ from starlette.background import BackgroundTask
 from .config import ChatModel, Settings
 from .db import Database
 from .llm import LLMClient, _Replica
+from .usage import Bill, CapExceeded, UsageService, estimate_tokens
 
 log = logging.getLogger("qwen.gateway")
 
@@ -103,6 +104,7 @@ class _Exchange:
     status: int = 0
     resp: httpx.Response | None = None
     complete: bool = True   # False while a stream is being relayed
+    prompt_chars: int = 0   # request size, to estimate usage when a stream ends without a usage report
     _done: bool = False
 
     async def finish(self) -> None:
@@ -120,11 +122,19 @@ class _Exchange:
             self.gw.db.log_api_usage(self.principal.key_id, self.principal.user_id, self.model_id, self.endpoint,
                                      self.status, self.usage.prompt, self.usage.completion,
                                      time.monotonic() - self.started)
+        if self.status < 400 or self.status == 499:
+            # Ledger (token caps). A client that disconnects mid-stream gets no usage report: estimate the prompt.
+            bill = Bill(self.principal.user_id, "api", self.principal.key_id)
+            if self.usage.prompt or self.usage.completion:
+                self.gw.usage.record(bill, self.model_id, self.usage.prompt, self.usage.completion)
+            elif self.prompt_chars:
+                self.gw.usage.record(bill, self.model_id, estimate_tokens(self.prompt_chars), 0, estimated=True)
 
 
 class Gateway:
-    def __init__(self, settings: Settings, db: Database, llm: LLMClient):
+    def __init__(self, settings: Settings, db: Database, llm: LLMClient, usage: UsageService):
         self.settings = settings
+        self.usage = usage
         self.cfg = settings.gateway
         self.db = db
         self.llm = llm
@@ -150,6 +160,14 @@ class Gateway:
         if not row["last_used_at"] or time.time() - row["last_used_at"] > TOUCH_EVERY:
             self.db.touch_api_key(row["key_id"])
         return Principal(row["key_id"], row["id"], row["username"])
+
+    def check_cap(self, principal: Principal) -> None:
+        """Refuse requests once the user's monthly tokens are used. 403, not 429: SDKs (OpenAI, Anthropic, Claude
+        Code) automatically retry 429s, which would only hammer the server until the month resets."""
+        try:
+            self.usage.check(principal.user_id)
+        except CapExceeded as e:
+            raise GatewayError(403, str(e), "permission_error") from None
 
     async def acquire(self, uid: str) -> None:
         try:
@@ -204,6 +222,8 @@ class Gateway:
     async def generate(self, request: Request, flavor: Flavor, endpoint: str, record: bool = True) -> Response:
         """/chat/completions, /completions (OpenAI) and /messages (Anthropic)."""
         principal = self.authenticate(request)
+        if record:                       # count_tokens (record=False) is free and allowed over the cap
+            self.check_cap(principal)
         body = await self._body(request)
         model = self.resolve(body.get("model"), flavor)
         body["model"] = model.model
@@ -216,12 +236,14 @@ class Gateway:
                 body["stream_options"] = {**opts, "include_usage": True}
                 hide_usage = True
         ex = _Exchange(self, principal, flavor, endpoint, model.id, record)
+        ex.prompt_chars = len(json.dumps(body.get("messages") or body.get("prompt") or "", ensure_ascii=False))
         return await self._forward(ex, self.llm.replicas(model.id), body, stream, hide_usage)
 
     async def embeddings(self, request: Request) -> Response:
         principal = self.authenticate(request)
         if not self._embedding:
             raise GatewayError(404, "No embedding model is configured", "not_found_error")
+        self.check_cap(principal)
         body = await self._body(request)
         body["model"] = self.settings.embedding.model
         ex = _Exchange(self, principal, "openai", "/embeddings", self.settings.embedding.model, True)

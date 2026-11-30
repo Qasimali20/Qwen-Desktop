@@ -11,8 +11,8 @@ from fastapi.staticfiles import StaticFiles
 from .config import ROOT, get_settings
 from .prompts import seed_defaults
 from . import audit
-from .routers import (admin, auth, connectors, conversations, files, gateway, keys, meta, projects, prompts, repos,
-                      shares, skills, voice, workspaces)
+from .routers import (admin, auth, connectors, conversations, files, gateway, keys, meta, plans, projects, prompts,
+                      repos, shares, skills, voice, workspaces)
 from .state import State
 
 log = logging.getLogger(__name__)
@@ -30,6 +30,9 @@ async def lifespan(app: FastAPI):
     s.repos.start()   # also resumes index jobs interrupted by a restart
     s.workspaces.start()
     audit.prune(s.db)
+    s.db.seed_default_plan()
+    if n := s.db.backfill_ledger():
+        log.info("usage ledger: copied %d earlier usage records", n)
     if n := s.db.encrypt_secrets():
         log.info("encrypted %d stored credentials that were kept in plain text", n)
     yield
@@ -40,7 +43,7 @@ async def lifespan(app: FastAPI):
 
 # The OpenAPI schema and docs are served to signed-in admins only (routers/admin.py), not publicly.
 app = FastAPI(title="Qwen Desktop", lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
-for r in (auth, admin, meta, projects, repos, workspaces, prompts, skills, connectors, files, conversations, shares, voice,
+for r in (auth, admin, plans, meta, projects, repos, workspaces, prompts, skills, connectors, files, conversations, shares, voice,
           keys, gateway):
     app.include_router(r.router)
 app.include_router(repos.by_id)

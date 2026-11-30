@@ -1,5 +1,5 @@
 import type {
-  ActivityEntry, AdminConnector, HealthReport, AdminUser, ApiKey, AppConfig, Connector, Attachment, Conversation, ConversationSummary, Project, ProjectDetail, PromptShortcut,
+  ActivityEntry, AdminConnector, HealthReport, Plan, UsageStatus, AdminUser, ApiKey, AppConfig, Connector, Attachment, Conversation, ConversationSummary, Project, ProjectDetail, PromptShortcut,
   PushInfo, Repo, RepoFile, ShareLink, SharedChat, Skill, StreamEvent, Workspace, WorkspaceChanges, TeamAccess, Usage, User, UserSettings,
 } from './types'
 
@@ -51,6 +51,16 @@ export const api = {
     deleteUser: (id: string) => req<void>(`/admin/users/${id}`, { method: 'DELETE' }),
     usage: (days: number) => req<Usage>(`/admin/usage?days=${days}`),
     health: () => req<HealthReport>('/admin/health'),
+    plans: () => req<Plan[]>('/admin/plans'),
+    createPlan: (body: { name: string; description: string; monthly_tokens: number | null; is_default: boolean }) =>
+      req<Plan>('/admin/plans', json('POST', body)),
+    updatePlan: (id: string, body: Partial<{ name: string; description: string; monthly_tokens: number | null; is_default: boolean }>) =>
+      req<Plan>(`/admin/plans/${id}`, json('PATCH', body)),
+    deletePlan: (id: string) => req<void>(`/admin/plans/${id}`, { method: 'DELETE' }),
+    setLimits: (uid: string, body: { plan_id: string | null; token_limit: number | null }) =>
+      req<UsageStatus>(`/admin/users/${uid}/limits`, json('PUT', body)),
+    grantTokens: (uid: string, tokens: number, note: string) =>
+      req<UsageStatus>(`/admin/users/${uid}/grants`, json('POST', { tokens, note })),
     keys: () => req<ApiKey[]>('/admin/keys'),
     revokeKey: (id: string) => req<void>(`/admin/keys/${id}`, { method: 'DELETE' }),
     activity: (p: { before?: number; category?: string; q?: string }) => {
@@ -62,6 +72,7 @@ export const api = {
     },
   },
 
+  usage: () => req<UsageStatus>('/usage'),
   keys: () => req<ApiKey[]>('/keys'),
   createKey: (name: string) => req<ApiKey & { key: string }>('/keys', json('POST', { name })),
   revokeKey: (id: string) => req<void>(`/keys/${id}`, { method: 'DELETE' }),

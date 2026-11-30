@@ -33,7 +33,9 @@ class UserPatch(BaseModel):
 
 @router.get("/users")
 def list_users(_: Admin, s: S):
-    return s.db.list_users()
+    users = s.db.list_users()
+    usage = s.usage.statuses(users)
+    return [{**u, "usage": usage[u["id"]]} for u in users]
 
 
 @router.post("/users")

@@ -295,6 +295,44 @@ CREATE TABLE IF NOT EXISTS audit_log (
 );
 CREATE INDEX IF NOT EXISTS ix_audit_at ON audit_log(at);
 CREATE INDEX IF NOT EXISTS ix_audit_action ON audit_log(action, at);
+
+-- Token accounting (usage.py). Append-only: rows outlive the chats, keys and users they came from, so
+-- deleting a conversation never lowers what a user has used this month. One row per model call.
+CREATE TABLE IF NOT EXISTS usage_ledger (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts REAL NOT NULL,
+    user_id TEXT,                     -- no FK: kept (and still attributable) after the user is deleted
+    source TEXT NOT NULL,             -- chat | title | vision | summary | api
+    model_id TEXT,
+    prompt_tokens INTEGER NOT NULL DEFAULT 0,
+    completion_tokens INTEGER NOT NULL DEFAULT 0,
+    estimated INTEGER NOT NULL DEFAULT 0,   -- 1: the server reported no usage (stopped stream), so it was estimated
+    ref TEXT                          -- conversation id, API key id, …
+);
+CREATE INDEX IF NOT EXISTS ix_ledger_user_ts ON usage_ledger(user_id, ts);
+CREATE INDEX IF NOT EXISTS ix_ledger_ts ON usage_ledger(ts);
+
+-- Plans: a monthly token allowance (NULL = unlimited). Exactly one plan is the default for users without one.
+CREATE TABLE IF NOT EXISTS plans (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL UNIQUE COLLATE NOCASE,
+    description TEXT NOT NULL DEFAULT '',
+    monthly_tokens INTEGER,
+    is_default INTEGER NOT NULL DEFAULT 0,
+    created_at REAL NOT NULL,
+    updated_at REAL NOT NULL
+);
+-- Extra tokens an admin gave a user for one month ("YYYY-MM").
+CREATE TABLE IF NOT EXISTS token_grants (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    period TEXT NOT NULL,
+    tokens INTEGER NOT NULL,
+    note TEXT NOT NULL DEFAULT '',
+    granted_by TEXT,
+    at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS ix_grants_user ON token_grants(user_id, period);
 """
 
 # Columns added after the first release; applied idempotently on start-up.
@@ -315,6 +353,10 @@ MIGRATIONS = [
     # Automatic sync of git repositories (RepoService._auto_sync_forever): per-repo switch, last remote check.
     ("repos", "auto_sync", "INTEGER NOT NULL DEFAULT 1"),
     ("repos", "checked_at", "REAL"),
+    # Token caps (usage.py): the user's plan (NULL = the default plan) and an optional personal monthly limit
+    # that replaces the plan's (NULL = use the plan; -1 = unlimited).
+    ("users", "plan_id", "TEXT REFERENCES plans(id) ON DELETE SET NULL"),
+    ("users", "token_limit", "INTEGER"),
 ]
 TEAM_ACCESS = ("none", "view", "edit")
 POST_MIGRATION_INDEXES = """
@@ -435,7 +477,7 @@ class Database:
         self._exec(f"UPDATE {table} SET {cols} WHERE id = ?", (*fields.values(), id_))
 
     # -- users & sessions -----------------------------------------------------
-    USER_COLS = "id, username, display_name, role, disabled, created_at, last_login_at"
+    USER_COLS = "id, username, display_name, role, disabled, created_at, last_login_at, plan_id, token_limit"
 
     def count_users(self) -> int:
         return self._one("SELECT COUNT(*) AS n FROM users")["n"]
@@ -517,17 +559,10 @@ class Database:
 
     # -- usage analytics ------------------------------------------------------
     def usage(self, since: float) -> dict[str, list[dict]]:
-        """Token usage from chats in the app and from the API gateway, grouped several ways."""
-        events = (
-            "WITH ev AS ("
-            " SELECT c.user_id, m.model_id, m.created_at AS ts, 'app' AS source,"
-            "  COALESCE(json_extract(m.usage, '$.prompt_tokens'), 0) AS pt,"
-            "  COALESCE(json_extract(m.usage, '$.completion_tokens'), 0) AS ct"
-            " FROM messages m JOIN conversations c ON c.id = m.conversation_id"
-            " WHERE m.role = 'assistant' AND m.created_at >= :since"
-            " UNION ALL"
-            " SELECT user_id, model_id, created_at, 'api', prompt_tokens, completion_tokens"
-            " FROM api_usage WHERE created_at >= :since AND status < 400) ")
+        """Token usage from the ledger (every model call: chat replies, titles, summaries, image descriptions, API),
+        grouped several ways. "replies" counts model calls. Source "app" is everything done in the app."""
+        events = ("WITH ev AS (SELECT user_id, model_id, ts, CASE WHEN source = 'api' THEN 'api' ELSE 'app' END "
+                  "AS source, prompt_tokens AS pt, completion_tokens AS ct FROM usage_ledger WHERE ts >= :since) ")
         tok = "COUNT(*) AS replies, SUM(pt) AS prompt_tokens, SUM(ct) AS completion_tokens"
         q = lambda sel, rest: self._all(f"{events} SELECT {sel}, {tok} FROM ev {rest}", {"since": since})
         return {
@@ -1246,6 +1281,119 @@ class Database:
 
     def delete_mcp_server(self, sid: str) -> None:
         self._exec("DELETE FROM mcp_servers WHERE id = ?", (sid,))
+
+    # -- token accounting & plans (usage.py) ----------------------------------------
+    def add_usage(self, row: dict) -> None:
+        self._exec("INSERT INTO usage_ledger(ts, user_id, source, model_id, prompt_tokens, completion_tokens, "
+                   "estimated, ref) VALUES (:ts, :user_id, :source, :model_id, :prompt_tokens, :completion_tokens, "
+                   ":estimated, :ref)", row)
+
+    def used_since(self, uid: str, since: float) -> int:
+        return self._one("SELECT COALESCE(SUM(prompt_tokens + completion_tokens), 0) AS n FROM usage_ledger "
+                         "WHERE user_id = ? AND ts >= ?", (uid, since))["n"]
+
+    def used_since_by_user(self, since: float) -> dict[str, int]:
+        return {r["user_id"]: r["n"] for r in self._all(
+            "SELECT user_id, SUM(prompt_tokens + completion_tokens) AS n FROM usage_ledger "
+            "WHERE ts >= ? AND user_id IS NOT NULL GROUP BY user_id", (since,))}
+
+    def backfill_ledger(self) -> int:
+        """One-time: copy usage recorded before the ledger existed (chat replies, API calls) into it. Guarded by an
+        app_meta row inserted in the same transaction, so the second server process skips it."""
+        with self._lock:
+            self._c.execute("BEGIN IMMEDIATE")
+            try:
+                if self._c.execute("SELECT 1 FROM app_meta WHERE key = 'ledger_backfilled'").fetchone():
+                    self._c.execute("ROLLBACK")
+                    return 0
+                n = self._c.execute(
+                    "INSERT INTO usage_ledger(ts, user_id, source, model_id, prompt_tokens, completion_tokens, ref) "
+                    "SELECT m.created_at, c.user_id, 'chat', m.model_id, "
+                    "COALESCE(json_extract(m.usage, '$.prompt_tokens'), 0), "
+                    "COALESCE(json_extract(m.usage, '$.completion_tokens'), 0), c.id "
+                    "FROM messages m JOIN conversations c ON c.id = m.conversation_id "
+                    "WHERE m.role = 'assistant' AND m.usage IS NOT NULL").rowcount
+                n += self._c.execute(
+                    "INSERT INTO usage_ledger(ts, user_id, source, model_id, prompt_tokens, completion_tokens, ref) "
+                    "SELECT created_at, user_id, 'api', model_id, prompt_tokens, completion_tokens, key_id "
+                    "FROM api_usage WHERE status < 400 OR status = 499").rowcount
+                self._c.execute("INSERT INTO app_meta(key, value) VALUES ('ledger_backfilled', ?)", (str(now()),))
+                self._c.execute("COMMIT")
+                return n
+            except BaseException:
+                self._c.execute("ROLLBACK")
+                raise
+
+    def list_plans(self) -> list[dict]:
+        return self._all("SELECT p.*, (SELECT COUNT(*) FROM users u WHERE u.plan_id = p.id OR "
+                         "(u.plan_id IS NULL AND p.is_default = 1)) AS users FROM plans p "
+                         "ORDER BY p.monthly_tokens IS NULL, p.monthly_tokens, p.name")
+
+    def get_plan(self, pid: str | None) -> dict | None:
+        return self._one("SELECT * FROM plans WHERE id = ?", (pid,)) if pid else None
+
+    def default_plan(self) -> dict | None:
+        return self._one("SELECT * FROM plans WHERE is_default = 1")
+
+    def plan_name_taken(self, name: str, exclude: str | None = None) -> bool:
+        return self._one("SELECT 1 FROM plans WHERE name = ? AND id IS NOT ?", (name, exclude)) is not None
+
+    def create_plan(self, fields: dict) -> dict:
+        pid, t = new_id(), now()
+        with self._lock:
+            self._c.execute("BEGIN")
+            try:
+                if fields.get("is_default"):
+                    self._c.execute("UPDATE plans SET is_default = 0")
+                self._c.execute("INSERT INTO plans(id, name, description, monthly_tokens, is_default, created_at, "
+                                "updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                                (pid, fields["name"], fields.get("description", ""), fields.get("monthly_tokens"),
+                                 int(bool(fields.get("is_default"))), t, t))
+                self._c.execute("COMMIT")
+            except BaseException:
+                self._c.execute("ROLLBACK")
+                raise
+        return self.get_plan(pid)
+
+    def update_plan(self, pid: str, fields: dict) -> dict:
+        with self._lock:
+            self._c.execute("BEGIN")
+            try:
+                if fields.get("is_default"):
+                    self._c.execute("UPDATE plans SET is_default = 0 WHERE id != ?", (pid,))
+                cols = {**fields, "updated_at": now()}
+                if "is_default" in cols:
+                    cols["is_default"] = int(bool(cols["is_default"]))
+                self._c.execute(f"UPDATE plans SET {', '.join(f'{k} = ?' for k in cols)} WHERE id = ?",
+                                (*cols.values(), pid))
+                self._c.execute("COMMIT")
+            except BaseException:
+                self._c.execute("ROLLBACK")
+                raise
+        return self.get_plan(pid)
+
+    def delete_plan(self, pid: str) -> None:
+        """Users on the plan fall back to the default plan (plan_id is set NULL by the foreign key)."""
+        self._exec("DELETE FROM plans WHERE id = ? AND is_default = 0", (pid,))
+
+    def seed_default_plan(self) -> None:
+        """First start with caps: one unlimited default plan, so nothing changes until admins set limits."""
+        t = now()
+        self._exec("INSERT INTO plans(id, name, description, monthly_tokens, is_default, created_at, updated_at) "
+                   "SELECT ?, 'Unlimited', 'No monthly limit', NULL, 1, ?, ? "
+                   "WHERE NOT EXISTS (SELECT 1 FROM plans)", (new_id(), t, t))
+
+    def add_grant(self, uid: str, period: str, tokens: int, note: str, granted_by: str) -> None:
+        self._exec("INSERT INTO token_grants(user_id, period, tokens, note, granted_by, at) VALUES (?, ?, ?, ?, ?, ?)",
+                   (uid, period, tokens, note, granted_by, now()))
+
+    def granted(self, uid: str, period: str) -> int:
+        return self._one("SELECT COALESCE(SUM(tokens), 0) AS n FROM token_grants WHERE user_id = ? AND period = ?",
+                         (uid, period))["n"]
+
+    def granted_by_user(self, period: str) -> dict[str, int]:
+        return {r["user_id"]: r["n"] for r in self._all(
+            "SELECT user_id, SUM(tokens) AS n FROM token_grants WHERE period = ? GROUP BY user_id", (period,))}
 
     # -- activity log -----------------------------------------------------------
     def add_audit(self, entry: dict) -> None:

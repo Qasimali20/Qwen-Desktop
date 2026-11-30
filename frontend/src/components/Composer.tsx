@@ -6,6 +6,7 @@ import { Recorder } from '../lib/audio'
 import { describeFindings, findSecrets, redactSecrets, type SecretFinding } from '../lib/secrets'
 import { useApp } from '../store/app'
 import { AttachmentChip } from './Message'
+import { UsageNotice } from './UsageMeter'
 
 type Pending = { key: string; file: File; att?: Attachment }
 
@@ -181,6 +182,7 @@ export function Composer({ modelId, onModelChange, onSend, onStop, streaming, pl
   const { config, settings, saveSettings, notify, navigate } = useApp()
   const shortcuts = useShortcuts()
   const skills = useApp((s) => s.skills)
+  const capped = useApp((s) => s.usage?.state === 'blocked')
   const [text, setText] = useState('')
   const [prompt, setPrompt] = useState<PromptShortcut | null>(null)
   const [skill, setSkill] = useState<Skill | null>(null)
@@ -202,7 +204,7 @@ export function Composer({ modelId, onModelChange, onSend, onStop, streaming, pl
   const analysisAvailable = !!model?.tools && !!config?.features.analysis
   const analysis = settings.analysis !== false && analysisAvailable
   const uploading = files.some((f) => !f.att)
-  const canSend = !streaming && !uploading && (text.trim().length > 0 || files.length > 0 || !!prompt || !!skill)
+  const canSend = !streaming && !uploading && !capped && (text.trim().length > 0 || files.length > 0 || !!prompt || !!skill)
 
   // "/" at the start of the composer opens the picker (shortcuts, then skills), filtered as you type.
   const slashQuery = !slashDismissed ? /^\/([a-z0-9-]*)$/i.exec(text)?.[1]?.toLowerCase() : undefined
@@ -263,7 +265,7 @@ export function Composer({ modelId, onModelChange, onSend, onStop, streaming, pl
 
   const submit = useCallback((override?: string, checked = false) => {
     const content = (override ?? text).trim()
-    if (streaming || uploading || (!content && !files.length && !prompt && !skill)) return
+    if (streaming || uploading || capped || (!content && !files.length && !prompt && !skill)) return
     if (!checked) {
       const findings = findSecrets(content)
       if (findings.length) {
@@ -278,7 +280,7 @@ export function Composer({ modelId, onModelChange, onSend, onStop, streaming, pl
     setFiles([])
     setPrompt(null)
     setSkill(null)
-  }, [text, files, streaming, uploading, onSend, thinking, webSearch, analysis, prompt, skill])
+  }, [text, files, streaming, uploading, capped, onSend, thinking, webSearch, analysis, prompt, skill])
 
   // ---- voice input
   useEffect(() => {
@@ -325,6 +327,7 @@ export function Composer({ modelId, onModelChange, onSend, onStop, streaming, pl
       onDragLeave={() => setDragging(false)}
       onDrop={(e) => { e.preventDefault(); setDragging(false); addFiles(e.dataTransfer.files) }}
     >
+      <UsageNotice />
       {slashOpen && (
         <SlashMenu items={slashItems} active={slashActive} onHover={setSlashIndex}
           onPick={(it) => pick(it)} onManage={(what) => navigate({ name: what })} />

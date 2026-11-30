@@ -21,6 +21,7 @@ from .repos import RepoService
 from .sandbox import Sandbox
 from .secretbox import SecretBox
 from .skills import SkillService
+from .usage import UsageService
 from .workspaces import WorkspaceService
 
 HEALTH_TTL = 10.0
@@ -32,7 +33,9 @@ class State:
         self.db = Database(settings.data_dir / "qwen-desktop.db", box=SecretBox.from_file())
         self.uploads = settings.data_dir / "uploads"
         self.uploads.mkdir(parents=True, exist_ok=True)
+        self.usage = UsageService(self.db)
         self.llm = LLMClient(settings)
+        self.llm.meter = self.usage.record
         self.extractor = DocumentExtractor(self.llm.http, settings.ocr)
         self.kb = KnowledgeBase(self.db, self.llm.http, settings.embedding)
         self.repos = RepoService(self.db, self.kb, settings.data_dir / "repos",
@@ -42,8 +45,8 @@ class State:
         self.skills = SkillService(self.db)
         self.connectors = ConnectorService(self.db)
         self.chat = ChatService(settings, self.db, self.llm, self.uploads, self.kb, self.sandbox, self.workspaces,
-                                self.skills, self.connectors)
-        self.gateway = Gateway(settings, self.db, self.llm)
+                                self.skills, self.connectors, self.usage)
+        self.gateway = Gateway(settings, self.db, self.llm, self.usage)
         self.throttle = LoginThrottle()
         self._health: tuple[float, dict] | None = None
         self._health_lock = asyncio.Lock()

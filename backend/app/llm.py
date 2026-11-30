@@ -10,13 +10,19 @@ import asyncio
 import itertools
 import json
 import time
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass, field
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import httpx
 
 from .config import ChatModel, Settings
+
+if TYPE_CHECKING:
+    from .usage import Bill
+
+# meter(bill, model_id, prompt_tokens, completion_tokens, estimated) — set by State to UsageService.record.
+Meter = Callable[["Bill", str, int, int, bool], None]
 
 COOLDOWN_S = 20.0
 _TIMEOUT = httpx.Timeout(connect=3.0, read=300.0, write=30.0, pool=10.0)
@@ -76,6 +82,18 @@ class LLMClient:
                                                                             max_keepalive_connections=32))
         self._pools = {m.id: _Pool([_Replica(u.rstrip("/")) for u in m.replicas])
                        for m in settings.chat_models}
+        self.meter: Meter | None = None
+
+    def _charge(self, bill: Bill | None, m: ChatModel, usage: dict | None, messages: list[dict],
+                out_chars: int) -> None:
+        """Record one call. Without a usage report (a stream the user stopped), estimate ~3 chars per token."""
+        if bill is None or self.meter is None:
+            return
+        if usage and (usage.get("prompt_tokens") or usage.get("completion_tokens")):
+            self.meter(bill, m.id, usage.get("prompt_tokens") or 0, usage.get("completion_tokens") or 0, False)
+        elif out_chars:
+            prompt = len(json.dumps(messages, ensure_ascii=False))
+            self.meter(bill, m.id, prompt // 3 + 1, out_chars // 3 + 1, True)
 
     async def close(self) -> None:
         await self.http.aclose()
@@ -131,7 +149,7 @@ class LLMClient:
         return body
 
     async def complete(self, m: ChatModel, messages: list[dict], *, max_tokens: int = 256,
-                       temperature: float | None = None) -> str:
+                       temperature: float | None = None, bill: Bill | None = None) -> str:
         body = self._payload(m, messages, tools=None, thinking=False, max_tokens=max_tokens,
                              stream=False, temperature=temperature)
         last: Exception | None = None
@@ -144,15 +162,35 @@ class LLMClient:
                     continue
                 if resp.status_code >= 400:
                     raise LLMError(_error_message(resp.text))
-                return resp.json()["choices"][0]["message"].get("content") or ""
+                data = resp.json()
+                text = data["choices"][0]["message"].get("content") or ""
+                self._charge(bill, m, data.get("usage"), messages, len(text))
+                return text
             except httpx.TransportError as e:
                 r.bench()
                 last = e
         raise LLMError(f"{m.label} is unreachable ({last})")
 
     async def stream(self, m: ChatModel, messages: list[dict], *, tools: list[dict] | None = None,
-                     thinking: bool = False, max_tokens: int | None = None,
-                     temperature: float | None = None) -> AsyncIterator[StreamEvent]:
+                     thinking: bool = False, max_tokens: int | None = None, temperature: float | None = None,
+                     bill: Bill | None = None) -> AsyncIterator[StreamEvent]:
+        """Stream a completion, charging it to `bill` when it ends, including when the consumer stops early."""
+        usage: dict | None = None
+        out_chars = 0
+        try:
+            async for ev in self._stream(m, messages, tools, thinking, max_tokens, temperature):
+                if ev.kind in ("reasoning", "text"):
+                    out_chars += len(ev.text)
+                elif ev.kind == "tool_calls":
+                    out_chars += sum(len(c.name) + len(c.arguments) for c in ev.tool_calls or [])
+                elif ev.kind == "finish":
+                    usage = ev.usage
+                yield ev
+        finally:
+            self._charge(bill, m, usage, messages, out_chars)
+
+    async def _stream(self, m: ChatModel, messages: list[dict], tools: list[dict] | None, thinking: bool,
+                      max_tokens: int | None, temperature: float | None) -> AsyncIterator[StreamEvent]:
         body = self._payload(m, messages, tools=tools, thinking=thinking, max_tokens=max_tokens,
                              stream=True, temperature=temperature)
         last: Exception | None = None

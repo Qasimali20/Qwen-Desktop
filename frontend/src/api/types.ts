@@ -228,6 +228,7 @@ export type StreamEvent =
   | { type: 'status'; text: string }
   | { type: 'title'; title: string }
   | ({ type: 'summary' } & ContextSummary)
+  | ({ type: 'usage' } & UsageStatus)
   | { type: 'done'; message: Message }
   | { type: 'error'; message: string; saved?: Message | null }
 
@@ -244,6 +245,36 @@ export interface User {
 export interface AdminUser extends User {
   chat_count: number
   last_seen_at: number | null
+  plan_id: string | null
+  token_limit: number | null      // personal monthly limit; null = the plan's; -1 = unlimited
+  usage: UsageStatus
+}
+
+/** A user's token budget for the current calendar month (backend/app/usage.py). */
+export interface UsageStatus {
+  period: string                  // "YYYY-MM"
+  period_start: number
+  period_end: number
+  used: number
+  limit: number | null            // null = unlimited (includes this month's grants)
+  base_limit: number | null
+  granted: number
+  remaining: number | null
+  percent: number | null
+  state: 'ok' | 'warn' | 'blocked'
+  plan: { id: string; name: string } | null
+  personal_limit: number | null
+}
+
+export interface Plan {
+  id: string
+  name: string
+  description: string
+  monthly_tokens: number | null   // null = unlimited
+  is_default: number
+  users: number
+  created_at: number
+  updated_at: number
 }
 
 export interface UsageRow { replies: number; prompt_tokens: number; completion_tokens: number }

@@ -981,3 +981,40 @@ kbd {
 .link-btn { all: unset; flex: none; cursor: pointer; color: var(--accent); font-size: 12px; }
 .link-btn:hover { text-decoration: underline; }
 .link-btn:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: 3px; }
+
+/* Token usage (UsageMeter.tsx) */
+.usage-bar { height: 6px; border-radius: 99px; background: var(--surface-2); overflow: hidden; border: 1px solid var(--border); }
+.usage-bar.compact { height: 5px; }
+.usage-bar span { display: block; height: 100%; background: var(--accent); border-radius: inherit; transition: width .3s; }
+.usage-bar.warn span { background: var(--warn); }
+.usage-bar.blocked span { background: var(--danger); }
+.usage-menu { padding: 6px 10px 10px; margin-bottom: 4px; border-bottom: 1px solid var(--border); display: grid; gap: 6px; }
+.usage-menu-head { display: flex; align-items: center; gap: 6px; font-size: 12px; font-weight: 600; color: var(--text-2); }
+.usage-menu-text { font-size: 12px; color: var(--text-3); font-variant-numeric: tabular-nums; }
+.usage-notice { display: flex; align-items: flex-start; gap: 8px; margin: 0 0 8px; padding: 8px 12px; border-radius: 10px; font-size: 13px;
+  color: var(--warn); background: color-mix(in srgb, var(--warn) 9%, transparent); border: 1px solid color-mix(in srgb, var(--warn) 28%, transparent); }
+.usage-notice svg { flex: none; margin-top: 2px; }
+.usage-notice.blocked { color: var(--danger); background: color-mix(in srgb, var(--danger) 8%, transparent); border-color: color-mix(in srgb, var(--danger) 28%, transparent); }
+
+/* Plans & limits (AdminPlans.tsx) */
+.usage-cell { min-width: 170px; }
+.usage-cell .usage-bar { margin-bottom: 4px; }
+.usage-cell > span { display: block; font-variant-numeric: tabular-nums; }
+.usage-warn { color: var(--warn); }
+.usage-blocked { color: var(--danger); font-weight: 600; }
+.plans-intro { margin: -4px 0 12px; }
+.plan-default { margin-left: 8px; }
+label.check { display: flex; align-items: center; gap: 8px; font-size: 13.5px; color: var(--text-2); }
+input.invalid { border-color: var(--danger) !important; }
+.modal.limits-dialog { max-width: 520px; gap: 10px; }
+.limits-status { display: grid; gap: 6px; font-size: 13px; color: var(--text-2); }
+.limits-h { margin: 10px 0 0; font-size: 14px; font-weight: 600; }
+.limits-row { display: grid; gap: 4px; font-size: 13px; color: var(--text-2); }
+.limits-row select, .limits-modes input:not([type]), .limits-grant input {
+  height: 34px; border: 1px solid var(--border); border-radius: 8px; background: var(--surface); color: var(--text); padding: 0 10px; font: inherit; font-size: 13.5px; }
+.limits-modes { display: grid; gap: 8px; font-size: 13.5px; }
+.limits-modes label { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.limits-modes input:not([type]) { width: 110px; }
+.limits-grant { display: flex; gap: 8px; flex-wrap: wrap; }
+.limits-grant input:first-child { width: 140px; }
+.limits-grant input:nth-child(2) { flex: 1; min-width: 140px; }

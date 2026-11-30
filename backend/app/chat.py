@@ -20,6 +20,7 @@ import time
 from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
 from datetime import datetime
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -36,6 +37,7 @@ from .skills import USE_SKILL, USER_SKILL_NOTE, SkillService
 from .repos import ProjectCode
 from .tools import (ANALYZE_IMAGE, FETCH_URL, GREP_CODE, LIST_FILES, READ_FILE, RUN_PYTHON, RUN_SHELL, SEARCH_KNOWLEDGE,
                     WEB_SEARCH, WORKSPACE_TOOLS, SearchConfig, ToolContext, ToolResult, run_tool)
+from .usage import Bill, UsageService
 from .workspaces import WorkspaceService
 
 log = logging.getLogger("qwen.chat")
@@ -190,7 +192,8 @@ def sse(event: str, **data: Any) -> bytes:
 
 class ChatService:
     def __init__(self, settings: Settings, db: Database, llm: LLMClient, uploads: Path, kb: KnowledgeBase,
-                 sandbox: Sandbox, workspaces: WorkspaceService, skills: SkillService, connectors: ConnectorService):
+                 sandbox: Sandbox, workspaces: WorkspaceService, skills: SkillService, connectors: ConnectorService,
+                 usage: UsageService):
         self.settings = settings
         self.db = db
         self.llm = llm
@@ -200,6 +203,7 @@ class ChatService:
         self.workspaces = workspaces
         self.skills = skills
         self.connectors = connectors
+        self.usage = usage
         self._describe_locks: dict[str, asyncio.Lock] = {}
 
     # ---------------------------------------------------------------- vision
@@ -208,14 +212,14 @@ class ChatService:
         vm = self.settings.vision_model
         return self.settings.model(vm) if vm else None
 
-    async def ask_vision(self, url: str, question: str) -> str:
+    async def ask_vision(self, url: str, question: str, bill: Bill | None = None) -> str:
         if not self.vision:
             raise LLMError("No vision model configured")
         msgs = [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": url}},
                                              {"type": "text", "text": question}]}]
-        return await self.llm.complete(self.vision, msgs, max_tokens=1500, temperature=0.2)
+        return await self.llm.complete(self.vision, msgs, max_tokens=1500, temperature=0.2, bill=bill)
 
-    async def describe(self, att: dict) -> str:
+    async def describe(self, att: dict, bill: Bill | None = None) -> str:
         """Cached, de-duplicated image description."""
         if att.get("text"):
             return att["text"]
@@ -224,7 +228,7 @@ class ChatService:
             fresh = self.db.get_attachment(att["id"])
             if fresh and fresh.get("text"):
                 return fresh["text"]
-            text = await self.ask_vision(data_url(Path(att["path"]), att["mime"]), DESCRIBE_PROMPT)
+            text = await self.ask_vision(data_url(Path(att["path"]), att["mime"]), DESCRIBE_PROMPT, bill)
             self.db.update_attachment(att["id"], {"text": text})
             att["text"] = text
         self._describe_locks.pop(att["id"], None)
@@ -397,7 +401,8 @@ class ChatService:
         pending = [a for a in images if a["id"] not in inline and not a.get("text")]
         if pending and self.vision:
             await emit(sse("status", text=f"Analysing {len(pending)} image{'s' * (len(pending) > 1)} with Qwen3-VL…"))
-            results = await asyncio.gather(*(self.describe(a) for a in pending), return_exceptions=True)
+            bill = Bill(conv["user_id"], "vision", conv["id"])
+            results = await asyncio.gather(*(self.describe(a, bill) for a in pending), return_exceptions=True)
             for a, r in zip(pending, results):
                 if isinstance(r, Exception):
                     a["text"] = f"(vision model unavailable: {r})"
@@ -444,7 +449,8 @@ class ChatService:
             await emit(sse("status", text=f"Summarising {len(old)} earlier message{'s' * (len(old) != 1)} to keep the "
                                           "whole conversation in context…"))
             lines = [summary.transcript_line(m, atts, user_text) for m in old]
-            text = await summary.summarize(self.llm, model, current["text"] if current else None, lines, reserve)
+            text = await summary.summarize(self.llm, model, current["text"] if current else None, lines, reserve,
+                                           Bill(conv["user_id"], "summary", conv["id"]))
             if text:
                 current = summary.record(text, old[-1], (current or {}).get("count", 0) + len(old), model.id)
                 self.db.set_context_summary(conv["id"], current)
@@ -474,7 +480,7 @@ class ChatService:
         return search
 
     # ---------------------------------------------------------------- titles
-    async def make_title(self, first_message: str) -> str | None:
+    async def make_title(self, first_message: str, bill: Bill | None = None) -> str | None:
         """Short title from the first message: the small utility model first, the default model as fallback."""
         prompt = [
             {"role": "system", "content": "You write very short titles for chat conversations."},
@@ -485,7 +491,8 @@ class ChatService:
                                                   self.settings.default_model))
         for model_id in candidates:
             try:
-                raw = await self.llm.complete(self.settings.model(model_id), prompt, max_tokens=24, temperature=0.3)
+                raw = await self.llm.complete(self.settings.model(model_id), prompt, max_tokens=24, temperature=0.3,
+                                              bill=bill)
             except LLMError:
                 log.warning("title generation with %s failed", model_id, exc_info=True)
                 continue
@@ -503,7 +510,8 @@ class ChatService:
 
         title_task = None
         if conv["title"] == "New chat" and sum(m["role"] == "user" for m in history) == 1:
-            title_task = asyncio.create_task(self.make_title(user_text(history[-1]) or "Attached files"))
+            title_task = asyncio.create_task(self.make_title(user_text(history[-1]) or "Attached files",
+                                                             Bill(conv["user_id"], "title", conv["id"])))
 
         mid = new_id()
         blocks: list[dict] = []
@@ -573,7 +581,8 @@ class ChatService:
                     tools += extra_schemas
                     tools = tools or None
                 wsc = self.settings.web_search
-                ctx = ToolContext(http=self.llm.http, images=images, ask_vision=self.ask_vision,
+                ctx = ToolContext(http=self.llm.http, images=images,
+                                  ask_vision=partial(self.ask_vision, bill=Bill(conv["user_id"], "vision", conv["id"])),
                                   search=SearchConfig(wsc.provider, wsc.api_key, wsc.url), search_knowledge=searcher,
                                   sandbox=runner, code=code,
                                   ws=self.workspaces.fs(workspace["id"]) if workspace else None,
@@ -604,7 +613,14 @@ class ChatService:
                     current: dict | None = None
                     round_text: list[str] = []
                     calls = []
-                    async for ev in self.llm.stream(model, messages, tools=tools, thinking=opts.thinking):
+                    if _round and self.usage.blocked(conv["user_id"]):
+                        # Out of tokens mid-task: stop between rounds instead of starting another model call.
+                        note = "\n\n*Stopped: you've reached your monthly token limit.*"
+                        blocks.append({"type": "text", "text": note})
+                        await emit(sse("block_start", index=len(blocks) - 1, block=blocks[-1]))
+                        break
+                    async for ev in self.llm.stream(model, messages, tools=tools, thinking=opts.thinking,
+                                                    bill=Bill(conv["user_id"], "chat", conv["id"])):
                         if ev.kind in ("reasoning", "text"):
                             btype = "thinking" if ev.kind == "reasoning" else "text"
                             if current is None or current["type"] != btype:
@@ -656,6 +672,7 @@ class ChatService:
                         self.db.update_conversation(conv["id"], {"title": title})
                         await emit(sse("title", title=title))
                 await emit(sse("done", message=save()))
+                await emit(sse("usage", **self.usage.status(conv["user_id"])))
             except LLMError as e:
                 await emit(sse("error", message=str(e), saved=save(error=str(e)) if blocks else None))
             except asyncio.CancelledError:

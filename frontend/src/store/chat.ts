@@ -1,5 +1,5 @@
 import { create } from 'zustand'
-import { api, streamMessage, type SendBody } from '../api/client'
+import { api, ApiError, streamMessage, type SendBody } from '../api/client'
 import type { Attachment, Block, Conversation, Message, PromptShortcut, Skill, StreamEvent } from '../api/types'
 import { useApp } from './app'
 
@@ -133,6 +133,11 @@ export const useChat = create<ChatState>((set, get) => {
         }
         break
       }
+      case 'usage': {
+        const { type: _type, ...usage } = ev
+        useApp.setState({ usage })
+        break
+      }
       case 'done':
         set((s) => ({ messages: s.messages.map((m) => (m.id === ev.message.id ? ev.message : m)) }))
         break
@@ -156,6 +161,7 @@ export const useChat = create<ChatState>((set, get) => {
       }
     } catch (e) {
       if ((e as Error).name !== 'AbortError') set({ error: (e as Error).message })
+      if (e instanceof ApiError && e.status === 403) void useApp.getState().refreshUsage()   // e.g. the monthly cap
     } finally {
       if (frame) cancelAnimationFrame(frame)
       flush()

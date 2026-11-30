@@ -242,6 +242,38 @@ When a chat outgrows the model's context, older turns are condensed instead of s
 The chat shows a divider after the last summarised message ("N earlier messages summarised"), which
 expands to the summary text.
 
+### Token caps — `usage.py`
+
+Every model call made for a user is appended to `usage_ledger`: chat replies (each round of the tool loop),
+chat titles, image descriptions, long-chat summaries, and API/IDE requests (`source`: `chat`, `title`,
+`vision`, `summary`, `api`). The ledger has no foreign keys and is never cascaded, so deleting a chat, key or
+user never lowers what was used. On first start, earlier usage (chat replies and API calls) is backfilled once,
+guarded by an `app_meta` row written in the same transaction.
+
+- **Metering.** All chat-engine calls go through `LLMClient.complete/stream` with a `Bill(user_id, source,
+  ref)`, and the client records usage when the call ends. A stream stopped before the server reports usage
+  is charged an estimate (about 3 characters per token, flagged `estimated`), so stopping is not a way
+  around the cap. The gateway records each proxied request, estimating the prompt when a client
+  disconnects mid-stream.
+- **Not metered:** document processing (OCR, embeddings for knowledge and code search), which is driven by
+  uploads and repository syncs rather than questions.
+- **Limits.** The monthly limit is the user's personal limit (`users.token_limit`; `-1` = unlimited), or
+  else their plan's `monthly_tokens` (`NULL` = unlimited; users without a plan get the default plan), plus
+  tokens an admin granted for the month (`token_grants`). Periods are calendar months in the server's
+  local time.
+- **Enforcement** is a hard stop with warnings:
+  - From 80%, the composer warns.
+  - At 100%, new chat messages get 403 and the composer disables sending.
+  - API requests get 403 `permission_error`, not 429, because SDKs and Claude Code retry 429s automatically.
+  - A reply already running finishes its current model call, and a multi-step tool loop stops between
+    rounds. `/v1/messages/count_tokens` stays free.
+- **UI.**
+  - Users see a meter in the user menu.
+  - Admins manage plans (*Admin → Plans*) and, per user (the gauge button in *Users*), the plan, a personal
+    limit or unlimited, and extra tokens for the month. All changes go to the activity log.
+  - *Usage* statistics read the same ledger, so they always match the caps.
+- **First start** creates one default plan, *Unlimited*, so nothing changes until admins set limits.
+
 ### Tools — `tools.py`
 
 | Tool | Available when | Notes |
@@ -433,7 +465,8 @@ migrations run idempotently on start-up.
 | Sharing | `shares`, `share_attachments` |
 | Team content | `prompts` (shortcuts), `skills` |
 | Integrations | `mcp_servers` |
-| Operations | `api_usage`, `audit_log`, `app_meta` |
+| Usage and caps | `usage_ledger` (append-only), `plans`, `token_grants`; `users.plan_id`, `users.token_limit` |
+| Operations | `api_usage` (per-request gateway log), `audit_log`, `app_meta` |
 
 Files live beside the database in `data/`:
 
@@ -449,7 +482,7 @@ Files live beside the database in `data/`:
 ## HTTP API
 
 All `/api` routes need a session cookie, and `/api/admin/*` needs the admin role. `/v1` needs an API key
-(`Authorization: Bearer qd-…` or `x-api-key`). There are 83 routes. Admins can browse the full schema at
+(`Authorization: Bearer qd-…` or `x-api-key`). There are 92 routes. Admins can browse the full schema at
 `/api/admin/docs` (Swagger UI; raw schema at `/api/admin/openapi.json`). It is not public.
 
 | Area | Routes |
@@ -465,6 +498,7 @@ All `/api` routes need a session cookie, and `/api/admin/*` needs the admin role
 | Connectors | `GET /api/connectors` · admin CRUD on `/api/admin/connectors` and `POST …/{sid}/refresh` |
 | Keys | `GET/POST /api/keys` · `DELETE /api/keys/{kid}` · admin `GET/DELETE /api/admin/keys` |
 | Admin | `/api/admin/users` CRUD · `GET /api/admin/usage`, `/activity`, `/health` |
+| Plans and caps | `GET /api/usage` (own status) · admin CRUD on `/api/admin/plans` · `PUT /api/admin/users/{uid}/limits` · `POST /api/admin/users/{uid}/grants` |
 | Voice | `POST /api/transcribe`, `/api/speak` |
 | Shares | `GET /api/shares`, `/api/shares/{sid}` |
 | Gateway | `GET /v1/models` · `POST /v1/chat/completions`, `/v1/completions`, `/v1/embeddings`, `/v1/messages`, `/v1/messages/count_tokens` |
@@ -602,8 +636,10 @@ Create temporary accounts for tests and delete them afterwards.
 - **MCP:** remote HTTP/SSE servers only. Local (stdio) servers and OAuth sign-in are not supported.
 - **Qwen3 Coder on spark-4** is started by a script, not a systemd unit, so it does not come back after a reboot.
 - **Backups** are stored on the same disk as the app.
-- **Tests and CI:** the backend has tests for the secret scanner, conversation summaries and repository
-  auto-sync only. There is no frontend test suite and no CI yet.
+- **Tests and CI:** backend tests cover the secret scanner, conversation summaries, repository auto-sync,
+  credential encryption, file serving and token caps. There is no frontend test suite and no CI yet.
+- **Single organisation:** plans and caps apply to individual users. Multi-tenancy (customer organisations
+  with their own admins and data) is the next phase. There is no frontend test suite and no CI yet.
 - **PDF generation:** some fonts render ₹ as a box in bold text, and very long table cells can
   overflow the page. The quality depends on the code the model writes.
 

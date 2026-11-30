@@ -5,6 +5,7 @@ import { api } from '../api/client'
 import type { ConversationSummary } from '../api/types'
 import { relativeDay } from '../lib/text'
 import { useApp } from '../store/app'
+import { UsageMenuSection } from './UsageMeter'
 
 function ItemMenu({ c, onClose }: { c: ConversationSummary; onClose: () => void }) {
   const { upsertConversation, removeConversation } = useApp()
@@ -42,6 +43,7 @@ function UserMenu() {
       {open && (
         <div className="menu user-dropdown">
           <div className="menu-label">{user.username}</div>
+          <UsageMenuSection />
           <button className="menu-item" onClick={() => { setOpen(false); setSettingsOpen(true) }}><Settings size={14} /> Settings</button>
           {config?.features.gateway && (
             <button className="menu-item" onClick={() => { setOpen(false); navigate({ name: 'developer' }) }}><KeyRound size={14} /> API keys &amp; IDE setup</button>
