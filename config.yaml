@@ -15,9 +15,13 @@ chat_models:
       - http://10.170.0.240:8001/v1   # spark-2
       - http://10.170.0.229:8002/v1   # spark-4
     context: 200000
-    max_tokens: 16384
+    max_tokens: 32768     # thinking uses part of it; the model card's examples allow 81920
     tools: true
     thinking: true        # supports chat_template_kwargs.enable_thinking
+    # From the Qwen3.6 model card. The presence penalty stops thinking from looping on a phrase until the
+    # output limit (seen with long "write 100 questions" requests).
+    sampling: {temperature: 0.7, top_p: 0.8, top_k: 20, presence_penalty: 1.5}
+    thinking_sampling: {temperature: 1.0, top_p: 0.95, top_k: 20, presence_penalty: 1.5}
     vision: false         # images are routed to the vision model
     default: true
 

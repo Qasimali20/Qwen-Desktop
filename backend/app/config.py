@@ -23,6 +23,12 @@ class ChatModel(BaseModel):
     thinking: bool = False
     vision: bool = False
     default: bool = False
+    # Sampling sent with every request, per mode; defaults are Qwen's general recommendations. Set them from
+    # the model card: without a presence penalty, thinking models can loop on a phrase until the output limit.
+    sampling: dict[str, int | float] = Field(default_factory=lambda: {
+        "temperature": 0.7, "top_p": 0.8, "top_k": 20, "presence_penalty": 0.5})
+    thinking_sampling: dict[str, int | float] = Field(default_factory=lambda: {
+        "temperature": 0.6, "top_p": 0.95, "top_k": 20})
 
 
 class Endpoint(BaseModel):

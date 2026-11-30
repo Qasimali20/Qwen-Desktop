@@ -342,7 +342,10 @@ RUN_PYTHON = Tool(
     "Each call runs in a FRESH process (variables do not persist) but files persist across calls in the "
     "working directory. User files are in ./data/ (read-only). Save charts with plt.savefig('name.png') "
     "or just leave figures open; save tables/exports into ./out/ to make them downloadable. "
-    "Print the results you need to see — stdout is returned (truncated if very long). No internet access.",
+    "Print the results you need to see — stdout is returned (truncated if very long). No internet access. "
+    "Keep each call's code reasonably short: to produce a long document (many sections, questions or rows), "
+    "write the content to a file over several calls (e.g. one JSON file per section) and assemble it in a "
+    "final call, because one reply has a limited output length and an over-long call is cut off and not run.",
     {"type": "object", "properties": {"code": {"type": "string", "description": "Python source to run"}},
      "required": ["code"]},
     _run_python, "Running analysis")
@@ -487,6 +490,31 @@ REGISTRY: dict[str, Tool] = {t.name: t for t in (WEB_SEARCH, FETCH_URL, ANALYZE_
                                                   RUN_PYTHON, RUN_SHELL, READ_FILE, LIST_FILES, GREP_CODE,
                                                   WS_WRITE_FILE, WS_EDIT_FILE, WS_GREP)}
 TOOL_TIMEOUT = {"run_python": SHELL_TIMEOUT_S + 30, "run_shell": SHELL_MAX_TIMEOUT_S + 30}
+
+
+def valid_arguments(raw: str) -> bool:
+    """Whether a tool call's arguments are a JSON object. Calls that aren't (usually because the reply hit its
+    output limit mid-call) must never be sent back to the model server: vLLM's chat templates parse them, so
+    one broken call would make every later request in the conversation fail."""
+    try:
+        return isinstance(json.loads(raw or "{}"), dict)
+    except ValueError:
+        return False
+
+
+def broken_call_note(name: str) -> str:
+    """What stands in for a broken call in the history sent to the model (not a call it could imitate)."""
+    return f"\n[{name} call not run: its arguments were incomplete]\n"
+
+
+def truncated_call(name: str, max_tokens: int, length: int) -> str:
+    """Told to the model instead of running a call the output limit cut off. A concrete size works where
+    "smaller steps" alone doesn't: models agree to split the work and then write one more huge call."""
+    budget = max_tokens * 3 // 2 // 1000 * 1000 or 1000    # ~half of what fits in one reply, in characters
+    return (f"Error: this {name} call was cut off after {length:,} characters because the reply reached the "
+            f"{max_tokens:,}-token output limit, so it was not run. Keep every call under about {budget:,} "
+            "characters: write the content to files in several calls (for example, a few items per call, "
+            "appending to a JSON file), then build the final file from them in one last short call.")
 
 
 async def run_tool(ctx: ToolContext, name: str, raw_args: str) -> tuple[str, bool, dict]:

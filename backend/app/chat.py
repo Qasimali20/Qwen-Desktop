@@ -36,7 +36,8 @@ from . import summary
 from .skills import USE_SKILL, USER_SKILL_NOTE, SkillService
 from .repos import ProjectCode
 from .tools import (ANALYZE_IMAGE, FETCH_URL, GREP_CODE, LIST_FILES, READ_FILE, RUN_PYTHON, RUN_SHELL, SEARCH_KNOWLEDGE,
-                    WEB_SEARCH, WORKSPACE_TOOLS, SearchConfig, ToolContext, ToolResult, run_tool)
+                    WEB_SEARCH, WORKSPACE_TOOLS, SearchConfig, ToolContext, ToolResult, run_tool,
+                    broken_call_note, truncated_call, valid_arguments)
 from .usage import Bill, UsageService
 from .workspaces import WorkspaceService
 
@@ -48,6 +49,7 @@ WORKSPACE_TOOL_ROUNDS = 50    # explore → edit → run tests → fix takes man
 TOOL_OVERHEAD_TOKENS = 1200
 IMAGE_TOKENS = 1600          # rough cost of one image in Qwen3-VL at our max_pixels
 VISION_IMAGE_LIMIT = 2       # matches --limit-mm-per-prompt on the VL server
+CUT_OFF_ROUNDS = 3           # stop a tool loop after this many rounds in a row cut off by the output limit
 STORED_TOOL_RESULT = 12_000  # chars of each tool result kept in history
 INLINE_DOCS_SHARE = 0.35     # project docs are inlined while they fit in this share of the context
 AUTO_RETRIEVE_K = 8
@@ -372,6 +374,10 @@ class ChatService:
                 if calls:
                     flush()
                 text.append(b["text"])
+            elif b["type"] == "tool" and not valid_arguments(b.get("arguments") or "{}"):
+                if calls:
+                    flush()
+                text.append(broken_call_note(b["name"]))
             elif b["type"] == "tool":
                 calls.append({"id": b["call_id"], "type": "function",
                               "function": {"name": b["name"], "arguments": b.get("arguments") or "{}"}})
@@ -610,10 +616,12 @@ class ChatService:
                         messages[0]["content"] += f"\n\n<retrieved_passages>\n{block['result']}\n</retrieved_passages>"
 
                 max_rounds = WORKSPACE_TOOL_ROUNDS if workspace else CODE_TOOL_ROUNDS if code else MAX_TOOL_ROUNDS
+                cut_off_rounds = 0          # consecutive rounds whose every tool call hit the output limit
                 for _round in range(max_rounds + 1):
                     current: dict | None = None
                     round_text: list[str] = []
                     calls = []
+                    finish = None
                     if _round and self.usage.blocked(conv["user_id"]):
                         # Out of tokens mid-task: stop between rounds instead of starting another model call.
                         note = "\n\n*Stopped: you've reached your monthly token limit.*"
@@ -634,19 +642,35 @@ class ChatService:
                             await emit(sse("delta", index=len(blocks) - 1, text=ev.text))
                         elif ev.kind == "tool_calls":
                             calls = ev.tool_calls or []
-                        elif ev.kind == "finish" and ev.usage:
-                            usage["prompt_tokens"] += ev.usage.get("prompt_tokens", 0)
-                            usage["completion_tokens"] += ev.usage.get("completion_tokens", 0)
+                        elif ev.kind == "finish":
+                            finish = ev.finish_reason
+                            if ev.usage:
+                                usage["prompt_tokens"] += ev.usage.get("prompt_tokens", 0)
+                                usage["completion_tokens"] += ev.usage.get("completion_tokens", 0)
 
+                    if calls and _round == max_rounds:
+                        # Calls asked for after the last allowed round are not run; say so instead of ending
+                        # the reply mid-task without explanation.
+                        note = (f"\n\n*Paused after {max_rounds} tool steps, the most one reply can take. "
+                                "Say “continue” to carry on from here.*")
+                        blocks.append({"type": "text", "text": note})
+                        await emit(sse("block_start", index=len(blocks) - 1, block=blocks[-1]))
+                    if finish == "length" and not calls:
+                        # Cut off mid-answer (or mid-thinking, with no answer at all): say so rather than
+                        # leave a reply that just stops.
+                        answered = bool("".join(round_text).strip())
+                        note = ("\n\n*The reply reached the output limit and was cut off. Say “continue” for "
+                                "the rest.*" if answered else
+                                "*The model spent its whole output limit thinking and didn't reach an answer. "
+                                "Try again with thinking turned off, or ask for less at once (for example, 20 "
+                                "items at a time).*")
+                        blocks.append({"type": "text", "text": note})
+                        await emit(sse("block_start", index=len(blocks) - 1, block=blocks[-1]))
                     if not calls or _round == max_rounds:
                         break
-                    messages.append({"role": "assistant", "content": "".join(round_text) or None,
-                                     "tool_calls": [{"id": c.id or new_id(), "type": "function",
-                                                     "function": {"name": c.name, "arguments": c.arguments}}
-                                                    for c in calls]})
                     idxs = []
-                    for c, tc in zip(calls, messages[-1]["tool_calls"]):
-                        block = {"type": "tool", "call_id": tc["id"], "name": c.name, "arguments": c.arguments,
+                    for c in calls:
+                        block = {"type": "tool", "call_id": c.id or new_id(), "name": c.name, "arguments": c.arguments,
                                  "result": None, "ok": None}
                         blocks.append(block)
                         idxs.append(len(blocks) - 1)
@@ -654,14 +678,40 @@ class ChatService:
 
                     async def exec_one(i: int) -> None:
                         b = blocks[i]
-                        result, ok, extra = await run_tool(ctx, b["name"], b["arguments"])
+                        if finish == "length" and not valid_arguments(b["arguments"]):
+                            # Cut off mid-call by the output limit: running a fragment would only confuse.
+                            result, ok, extra = truncated_call(b["name"], model.max_tokens, len(b["arguments"])), False, {}
+                        else:
+                            result, ok, extra = await run_tool(ctx, b["name"], b["arguments"])
                         b["result"], b["ok"] = result[:STORED_TOOL_RESULT], ok
                         b.update(extra)
                         await emit(sse("tool_result", index=i, result=b["result"], ok=ok, **extra))
 
                     await asyncio.gather(*(exec_one(i) for i in idxs))
+                    # Calls with broken arguments are reported in a note rather than replayed as calls (see
+                    # valid_arguments); the model still reads why they failed.
+                    good = [i for i in idxs if valid_arguments(blocks[i]["arguments"])]
+                    broken = [i for i in idxs if i not in good]
+                    content = "".join(round_text) + "".join(broken_call_note(blocks[i]["name"]) for i in broken)
+                    messages.append({"role": "assistant", "content": content or None})
+                    if good:
+                        messages[-1]["tool_calls"] = [{"id": blocks[i]["call_id"], "type": "function",
+                                                       "function": {"name": blocks[i]["name"],
+                                                                    "arguments": blocks[i]["arguments"]}}
+                                                      for i in good]
                     messages += [{"role": "tool", "tool_call_id": blocks[i]["call_id"], "content": blocks[i]["result"]}
-                                 for i in idxs]
+                                 for i in good]
+                    if broken:
+                        messages.append({"role": "user", "content": "\n\n".join(blocks[i]["result"] for i in broken)})
+                    cut_off_rounds = cut_off_rounds + 1 if finish == "length" and not good else 0
+                    if cut_off_rounds >= CUT_OFF_ROUNDS:
+                        # The model keeps writing more than fits in one reply; more rounds only spend the
+                        # user's tokens.
+                        note = ("\n\n*Stopped: each attempt was longer than one reply can be. Try asking for it "
+                                "in smaller parts (for example, 20 items at a time).*")
+                        blocks.append({"type": "text", "text": note})
+                        await emit(sse("block_start", index=len(blocks) - 1, block=blocks[-1]))
+                        break
 
                 if title_task:
                     try:

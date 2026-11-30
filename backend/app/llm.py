@@ -139,11 +139,7 @@ class LLMClient:
             body["tool_choice"] = "auto"
         if m.thinking:
             body["chat_template_kwargs"] = {"enable_thinking": thinking}
-        # Qwen-recommended sampling (thinking vs. instruct mode).
-        if thinking and m.thinking:
-            body.update(temperature=0.6, top_p=0.95, top_k=20)
-        else:
-            body.update(temperature=0.7, top_p=0.8, top_k=20, presence_penalty=0.5)
+        body.update(m.thinking_sampling if thinking and m.thinking else m.sampling)
         if temperature is not None:
             body["temperature"] = temperature
         return body
@@ -185,6 +181,10 @@ class LLMClient:
                     out_chars += sum(len(c.name) + len(c.arguments) for c in ev.tool_calls or [])
                 elif ev.kind == "finish":
                     usage = ev.usage
+                    # vLLM reports "tool_calls" even when the output limit cut a tool call off mid-arguments;
+                    # a reply that used its whole output budget was cut off, whatever the server says.
+                    if usage and usage.get("completion_tokens", 0) >= (max_tokens or m.max_tokens):
+                        ev.finish_reason = "length"
                 yield ev
         finally:
             self._charge(bill, m, usage, messages, out_chars)
