@@ -1,6 +1,6 @@
 import { LogoMark } from './LogoMark'
 import { useEffect, useMemo, useRef, useState } from 'react'
-import { ChevronsUpDown, FolderOpen, GraduationCap, KeyRound, LogOut, MessageSquare, MoreHorizontal, PanelLeftClose, Pin, PinOff, Plus, Search, Settings, ShieldCheck, Trash2, X, Zap } from 'lucide-react'
+import { Building2, ChevronsUpDown, FolderOpen, GraduationCap, KeyRound, LogOut, MessageSquare, MoreHorizontal, PanelLeftClose, Pin, PinOff, Plus, Search, Settings, ShieldCheck, Trash2, X, Zap } from 'lucide-react'
 import { api } from '../api/client'
 import type { ConversationSummary } from '../api/types'
 import { relativeDay } from '../lib/text'
@@ -42,7 +42,7 @@ function UserMenu() {
     <div className="user-menu" ref={ref}>
       {open && (
         <div className="menu user-dropdown">
-          <div className="menu-label">{user.username}</div>
+          <div className="menu-label">{user.username}{user.org ? ` · ${user.org.name}` : ''}</div>
           <UsageMenuSection />
           <button className="menu-item" onClick={() => { setOpen(false); setSettingsOpen(true) }}><Settings size={14} /> Settings</button>
           {config?.features.gateway && (
@@ -50,6 +50,9 @@ function UserMenu() {
           )}
           {user.role === 'admin' && (
             <button className="menu-item" onClick={() => { setOpen(false); navigate({ name: 'admin' }) }}><ShieldCheck size={14} /> Admin console</button>
+          )}
+          {!!user.platform_admin && (
+            <button className="menu-item" onClick={() => { setOpen(false); navigate({ name: 'platform' }) }}><Building2 size={14} /> Platform console</button>
           )}
           <button className="menu-item" onClick={() => { setOpen(false); void signOut() }}><LogOut size={14} /> Sign out</button>
         </div>

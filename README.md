@@ -242,6 +242,44 @@ When a chat outgrows the model's context, older turns are condensed instead of s
 The chat shows a divider after the last summarised message ("N earlier messages summarised"), which
 expands to the summary text.
 
+### Organisations (multi-tenancy)
+
+Every user belongs to one organisation (a customer company). Everything shared "with the team" is shared
+within it:
+
+- projects shared as *team can use* or *team can edit*
+- team skills and shortcuts
+- connectors
+- share links and the files in them
+- the activity log, usage statistics and API key administration
+
+Anything belonging to another organisation answers **404** ("not found"), so its IDs aren't even confirmed.
+Private things (chats, personal skills and shortcuts, API keys) stay private to their owner, as before.
+
+- **Roles.**
+  - *Platform admins* (`users.platform_admin`, the *Platform* console) manage organisations, the plan
+    catalogue, server health and activity across all organisations.
+  - *Organisation admins* (`role = 'admin'`, the *Admin* console) manage their own users, plans and limits
+    (among the plans their organisation is allowed), connectors, team skills and shortcuts, and see their own
+    activity, usage and API keys.
+  - A platform admin is also an admin of their own organisation.
+- **Isolation in SQL.** Team-visibility queries resolve the viewer's organisation inside the statement
+  (`org_id = (SELECT org_id FROM users WHERE id = ?)`), so every call site that passes the viewer's ID is
+  organisation-safe. Admin routes resolve users through `routers/admin.member()` (same organisation, or 404).
+  The connector IDs saved in a user's settings are filtered to their organisation before any tool is offered.
+- **Creating an organisation** (platform console) creates its first admin, its allowed plans, its default
+  plan and an optional monthly token budget, and seeds the default team shortcuts.
+- **Suspending one** deletes its sessions at once. Sign-in and API keys are refused (`session_user` and
+  `api_key_user` require `organizations.status = 'active'`). No data is deleted.
+- **Usernames are global,** because sign-in has no organisation field. Use email addresses for customers.
+  A taken username is reported without saying which organisation has it.
+- **Migration.** On the first start with organisations, all existing data became *Default organisation*
+  and the existing admins became platform admins. Schema changes take an `IMMEDIATE` write lock first, so the
+  two server processes starting together never race.
+- **Platform actions** (creating, changing or suspending organisations; the plan catalogue) are logged with
+  `org_id NULL`, which only platform admins see. Inside a customer's log, the operator appears as "Platform
+  administrator".
+
 ### Token caps — `usage.py`
 
 Every model call made for a user is appended to `usage_ledger`: chat replies (each round of the tool loop),
@@ -258,9 +296,11 @@ guarded by an `app_meta` row written in the same transaction.
 - **Not metered:** document processing (OCR, embeddings for knowledge and code search), which is driven by
   uploads and repository syncs rather than questions.
 - **Limits.** The monthly limit is the user's personal limit (`users.token_limit`; `-1` = unlimited), or
-  else their plan's `monthly_tokens` (`NULL` = unlimited; users without a plan get the default plan), plus
-  tokens an admin granted for the month (`token_grants`). Periods are calendar months in the server's
-  local time.
+  else their plan's `monthly_tokens` (`NULL` = unlimited; users without a plan get their organisation's
+  default plan), plus tokens an admin granted for the month (`token_grants`). On top of that, an
+  organisation's `token_budget` caps the total for all its users, so a user is stopped by whichever runs
+  out first, and the message says which. Every ledger row records the user's organisation, so the budget
+  is unaffected by users being deleted. Periods are calendar months in the server's local time.
 - **Enforcement** is a hard stop with warnings:
   - From 80%, the composer warns.
   - At 100%, new chat messages get 403 and the composer disables sending.
@@ -431,6 +471,7 @@ send*, *Send anyway* or *Edit*. Uploaded documents and indexed repository files 
 
 | Boundary | Control |
 |---|---|
+| Organisations ↔ each other | Everything shared is scoped to the organisation in SQL. Cross-organisation IDs give 404. Share links only work within the sharer's organisation. Suspension ends sessions and API keys at once. Covered by `tests/test_tenancy.py` and an HTTP attack run that tries every route against another organisation's data. |
 | Users ↔ each other | Every query is scoped by owner. Objects owned by someone else return **404**, not 403, so their IDs are not confirmed. Shared projects re-check access per message. |
 | Model-generated code ↔ host | Docker with no network, read-only root, all capabilities dropped, `no-new-privileges`, non-root user, memory/CPU/PID limits, read-only input mounts. Workspace git directory mounted read-only and outside the tree. |
 | Model ↔ internal network | `fetch_url` allows only globally routable addresses, checked on every redirect hop. |
@@ -465,7 +506,8 @@ migrations run idempotently on start-up.
 | Sharing | `shares`, `share_attachments` |
 | Team content | `prompts` (shortcuts), `skills` |
 | Integrations | `mcp_servers` |
-| Usage and caps | `usage_ledger` (append-only), `plans`, `token_grants`; `users.plan_id`, `users.token_limit` |
+| Organisations | `organizations` (status, budget, default plan), `org_plans`; `org_id` on users, projects, prompts, skills, mcp_servers, audit_log, usage_ledger |
+| Usage and caps | `usage_ledger` (append-only), `plans` (platform catalogue), `token_grants`; `users.plan_id`, `users.token_limit` |
 | Operations | `api_usage` (per-request gateway log), `audit_log`, `app_meta` |
 
 Files live beside the database in `data/`:
@@ -482,8 +524,8 @@ Files live beside the database in `data/`:
 ## HTTP API
 
 All `/api` routes need a session cookie, and `/api/admin/*` needs the admin role. `/v1` needs an API key
-(`Authorization: Bearer qd-…` or `x-api-key`). There are 92 routes. Admins can browse the full schema at
-`/api/admin/docs` (Swagger UI; raw schema at `/api/admin/openapi.json`). It is not public.
+(`Authorization: Bearer qd-…` or `x-api-key`). There are 97 routes. Admins can browse the full schema at
+`/api/admin/docs` (platform admins; Swagger UI, raw schema at `/api/admin/openapi.json`). It is not public.
 
 | Area | Routes |
 |---|---|
@@ -498,7 +540,8 @@ All `/api` routes need a session cookie, and `/api/admin/*` needs the admin role
 | Connectors | `GET /api/connectors` · admin CRUD on `/api/admin/connectors` and `POST …/{sid}/refresh` |
 | Keys | `GET/POST /api/keys` · `DELETE /api/keys/{kid}` · admin `GET/DELETE /api/admin/keys` |
 | Admin | `/api/admin/users` CRUD · `GET /api/admin/usage`, `/activity`, `/health` |
-| Plans and caps | `GET /api/usage` (own status) · admin CRUD on `/api/admin/plans` · `PUT /api/admin/users/{uid}/limits` · `POST /api/admin/users/{uid}/grants` |
+| Plans and caps | `GET /api/usage` (own status) · `GET /api/admin/plans` (the organisation's plans) · `PUT /api/admin/users/{uid}/limits` · `POST /api/admin/users/{uid}/grants` |
+| Platform | `/api/platform/orgs` (list, create with first admin, update/suspend) · CRUD on `/api/platform/plans` · `GET /api/platform/health`, `/activity` |
 | Voice | `POST /api/transcribe`, `/api/speak` |
 | Shares | `GET /api/shares`, `/api/shares/{sid}` |
 | Gateway | `GET /v1/models` · `POST /v1/chat/completions`, `/v1/completions`, `/v1/embeddings`, `/v1/messages`, `/v1/messages/count_tokens` |
@@ -638,8 +681,12 @@ Create temporary accounts for tests and delete them afterwards.
 - **Backups** are stored on the same disk as the app.
 - **Tests and CI:** backend tests cover the secret scanner, conversation summaries, repository auto-sync,
   credential encryption, file serving and token caps. There is no frontend test suite and no CI yet.
-- **Single organisation:** plans and caps apply to individual users. Multi-tenancy (customer organisations
-  with their own admins and data) is the next phase. There is no frontend test suite and no CI yet.
+- **Organisations:**
+  - Connector short names (`mcp_servers.name`) are unique across all organisations, because they're a
+    column-level `UNIQUE`.
+  - Organisations can be suspended but not deleted yet.
+  - There are no self-service sign-up or email invitations; organisations and their first admin are
+    created in the platform console. There is no frontend test suite and no CI yet.
 - **PDF generation:** some fonts render ₹ as a box in bold text, and very long table cells can
   overflow the page. The quality depends on the code the model writes.
 

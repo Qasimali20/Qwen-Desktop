@@ -83,11 +83,11 @@ class State:
 
     def readable_attachment(self, aid: str, user: dict, with_text: bool = False) -> dict:
         """An attachment the user owns, a file in a project they can see (e.g. a team project), or a file shown
-        in a chat shared by link (links are open to every signed-in user; attachment ids are unguessable)."""
+        in a chat shared by someone in the user's organisation (attachment ids are also unguessable)."""
         att = self.db.get_attachment(aid, with_text=with_text)
         if att and (att["user_id"] == user["id"]
                     or (att["project_id"] and self.db.get_project(att["project_id"], user["id"]))
-                    or self.db.shared_attachment(aid)):
+                    or self.db.shared_attachment(aid, user["id"])):
             return att
         raise HTTPException(404, "File not found")
 

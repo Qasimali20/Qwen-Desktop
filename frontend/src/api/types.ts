@@ -240,6 +240,25 @@ export interface User {
   disabled: number
   created_at: number
   last_login_at: number | null
+  org_id: string
+  platform_admin: number       // 1: also manages organisations, the plan catalogue and the servers
+  org?: { id: string; name: string } | null
+}
+
+/** A customer organisation (platform console). */
+export interface Org {
+  id: string
+  name: string
+  slug: string
+  status: 'active' | 'suspended'
+  token_budget: number | null  // monthly, whole organisation; null = unlimited
+  default_plan_id: string | null
+  plan_ids: string[]
+  users: number
+  admins: number
+  created_at: number
+  updated_at: number
+  usage: { period: string; period_end: number; used: number; budget: number | null; state: 'ok' | 'warn' | 'blocked'; percent: number | null }
 }
 
 export interface AdminUser extends User {
@@ -264,6 +283,8 @@ export interface UsageStatus {
   state: 'ok' | 'warn' | 'blocked'
   plan: { id: string; name: string } | null
   personal_limit: number | null
+  blocked_by: 'user' | 'org' | null
+  org: { id: string; name: string; budget: number | null; used: number; state: 'ok' | 'warn' | 'blocked'; percent: number | null } | null
 }
 
 export interface Plan {
@@ -271,7 +292,9 @@ export interface Plan {
   name: string
   description: string
   monthly_tokens: number | null   // null = unlimited
-  is_default: number
+  is_default: number            // catalogue: the plan new organisations start on
+  org_default?: number          // an organisation's list: its default plan
+  orgs?: number                 // catalogue: organisations allowed to use it
   users: number
   created_at: number
   updated_at: number
@@ -285,6 +308,7 @@ export interface Usage {
   by_model: (UsageRow & { model_id: string | null })[]
   by_source: (UsageRow & { source: 'app' | 'api' })[]
   by_day: (UsageRow & { day: string })[]
+  org: Org['usage']
 }
 
 /** An expert playbook the model loads (use_skill) or the user picks in the composer. */
@@ -358,6 +382,8 @@ export interface ActivityEntry {
   target_label: string | null
   details: Record<string, unknown>
   ip: string | null
+  org_id?: string | null
+  org_name?: string | null   // platform activity
 }
 
 export interface PromptShortcut {

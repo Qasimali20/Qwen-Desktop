@@ -62,9 +62,10 @@ def list_shares(user: User, s: S):
 @router.get("/api/shares/{sid}")
 def view_share(sid: str, user: User, s: S):
     share = s.db.get_share(sid, with_messages=True)
-    if not share:
+    owner = s.db.get_user(share["user_id"]) if share else None
+    # Links work for signed-in people in the sharer's organisation only; to anyone else they don't exist.
+    if not share or not owner or owner["org_id"] != user["org_id"]:
         raise HTTPException(404, "This link does not exist or has been removed")
-    owner = s.db.get_user(share["user_id"])
     msgs = share.pop("messages")
     atts = s.db.get_attachments([a for m in msgs for a in m["attachment_ids"]])
     for m in msgs:

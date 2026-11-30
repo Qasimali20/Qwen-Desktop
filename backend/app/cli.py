@@ -31,7 +31,9 @@ def main() -> None:
     sub = ap.add_subparsers(dest="cmd", required=True)
     c = sub.add_parser("create-user")
     c.add_argument("username")
-    c.add_argument("--admin", action="store_true")
+    c.add_argument("--admin", action="store_true", help="admin of their organisation")
+    c.add_argument("--platform-admin", action="store_true", help="also manages organisations and plans")
+    c.add_argument("--org", help="organisation short name (slug); default: the first organisation")
     c.add_argument("--name")
     c.add_argument("--password")
     r = sub.add_parser("reset-password")
@@ -42,8 +44,10 @@ def main() -> None:
 
     db = Database(get_settings().data_dir / "qwen-desktop.db")
     if args.cmd == "list-users":
+        orgs = {o["id"]: o["slug"] for o in db.list_orgs()}
         for u in db.list_users():
-            print(f"{u['username']:<20} {u['role']:<6} {'disabled' if u['disabled'] else 'active'}")
+            print(f"{u['username']:<28} {orgs.get(u['org_id'], '?'):<16} {u['role']:<6}"
+                  f"{' platform' if u['platform_admin'] else '         '} {'disabled' if u['disabled'] else 'active'}")
         return
 
     pw, generated = _password(args.password)
@@ -54,11 +58,20 @@ def main() -> None:
         if db.get_user_auth(args.username):
             sys.exit(f"User {args.username!r} already exists")
         first = db.count_users() == 0
+        org_id = None
+        if args.org:
+            org = next((o for o in db.list_orgs() if o["slug"].lower() == args.org.lower()), None)
+            if not org:
+                sys.exit(f"No organisation {args.org!r}. Existing: {', '.join(o['slug'] for o in db.list_orgs()) or 'none'}")
+            org_id = org["id"]
+        # A fresh install's first account runs the platform (otherwise nobody could create organisations).
         user = db.create_user(args.username, args.name or args.username, hash_password(pw),
-                              "admin" if args.admin or first else "user")
+                              "admin" if args.admin or first else "user", org_id=org_id,
+                              platform_admin=args.platform_admin or first)
         if first:
             db.claim_orphans(user["id"])  # existing chats/projects belong to the first account
-        print(f"Created {user['role']} {user['username']!r}" + (" (claimed existing data)" if first else ""))
+        print(f"Created {user['role']} {user['username']!r}" + (" (platform admin)" if user["platform_admin"] else "")
+              + (" (claimed existing data)" if first else ""))
     else:
         u = db.get_user_auth(args.username)
         if not u:

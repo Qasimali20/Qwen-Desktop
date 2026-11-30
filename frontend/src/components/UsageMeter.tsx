@@ -27,6 +27,11 @@ export function UsageMenuSection() {
         {usageLine(u)}
         {u.limit !== null && <> · resets {shortDate(u.period_end)}</>}
       </div>
+      {u.org && u.org.budget !== null && (
+        <div className={`usage-menu-text${u.org.state !== 'ok' ? ` usage-${u.org.state}` : ''}`}>
+          {u.org.name}: {formatTokens(u.org.used)} of {formatTokens(u.org.budget)}
+        </div>
+      )}
     </div>
   )
 }
@@ -34,15 +39,21 @@ export function UsageMenuSection() {
 /** Banner above the composer from 80% of the monthly limit; at 100% it explains why sending is off. */
 export function UsageNotice() {
   const u = useApp((s) => s.usage)
-  if (!u || u.state === 'ok' || u.limit === null) return null
+  if (!u || u.state === 'ok') return null
   const reset = shortDate(u.period_end)
+  // Warn about whichever budget is closer to running out: the user's own or the organisation's.
+  const orgWarn = u.org?.state === 'warn' && (u.limit === null || (u.org.percent ?? 0) > (u.percent ?? 0))
   return (
     <div className={`usage-notice ${u.state}`} role="status">
       <AlertTriangle size={14} />
       <span>
-        {u.state === 'blocked'
-          ? <>You've used this month's {formatTokens(u.limit)} tokens. Sending is paused until {reset}, or until an admin adds tokens.</>
-          : <>You've used {Math.floor(u.percent ?? 0)}% of this month's tokens ({usageLine(u)}). Resets {reset}.</>}
+        {u.blocked_by === 'org'
+          ? <>Your organisation has used its monthly budget. Sending is paused for everyone until {reset}.</>
+          : u.state === 'blocked'
+            ? <>You've used this month's {formatTokens(u.limit ?? 0)} tokens. Sending is paused until {reset}, or until an admin adds tokens.</>
+            : orgWarn
+              ? <>Your organisation has used {Math.floor(u.org?.percent ?? 0)}% of its monthly budget. Resets {reset}.</>
+              : <>You've used {Math.floor(u.percent ?? 0)}% of this month's tokens ({usageLine(u)}). Resets {reset}.</>}
       </span>
     </div>
   )

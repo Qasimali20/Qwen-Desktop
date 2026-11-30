@@ -1018,3 +1018,15 @@ input.invalid { border-color: var(--danger) !important; }
 .limits-grant { display: flex; gap: 8px; flex-wrap: wrap; }
 .limits-grant input:first-child { width: 140px; }
 .limits-grant input:nth-child(2) { flex: 1; min-width: 140px; }
+
+/* Platform console & organisation tab */
+.page-sub { margin-left: 12px; font-size: 14px; }
+.modal.org-dialog { max-width: 560px; gap: 12px; max-height: 92vh; overflow: auto; }
+.org-dialog .limits-row input, .org-dialog .limits-row select { height: 34px; border: 1px solid var(--border); border-radius: 8px;
+  background: var(--surface); color: var(--text); padding: 0 10px; font: inherit; font-size: 13.5px; }
+.org-plans { border: 1px solid var(--border); border-radius: 10px; padding: 10px 12px; margin: 0; display: grid; gap: 8px; }
+.org-plans legend { font-size: 12.5px; color: var(--text-2); padding: 0 4px; }
+.org-budget { display: grid; gap: 8px; margin-bottom: 16px; }
+.org-budget p { margin: 0; }
+.org-dialog .form-grid { grid-template-columns: 1fr; }
+.org-dialog .form-grid input, .org-dialog .pw-row input { width: 100%; min-width: 0; }

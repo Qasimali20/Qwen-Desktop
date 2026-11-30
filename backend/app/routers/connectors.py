@@ -61,21 +61,22 @@ class ConnectorPatch(BaseModel):
     _headers = field_validator("headers")(_check_headers)
 
 
-def _server(s, sid: str) -> dict:
-    if not (srv := s.db.get_mcp_server(sid)):
+def _server(s, sid: str, admin: dict) -> dict:
+    """A connector of the admin's own organisation (404 for any other)."""
+    if not (srv := s.db.get_mcp_server(sid, admin["org_id"])):
         raise HTTPException(404, "Connector not found")
     return srv
 
 
 @router.get("/api/connectors")
-def available(_: User, s: S):
+def available(user: User, s: S):
     """Servers a user can switch on in the composer."""
-    return [s.connectors.public(x) for x in s.connectors.available() if x["tool_list"]]
+    return [s.connectors.public(x) for x in s.connectors.available(user["org_id"]) if x["tool_list"]]
 
 
 @router.get("/api/admin/connectors")
-def list_all(_: Admin, s: S):
-    return [s.connectors.public(x, admin=True) for x in s.db.list_mcp_servers()]
+def list_all(admin: Admin, s: S):
+    return [s.connectors.public(x, admin=True) for x in s.db.list_mcp_servers(admin["org_id"])]
 
 
 @router.post("/api/admin/connectors", status_code=201)
@@ -87,7 +88,7 @@ async def create(body: ConnectorIn, admin: Admin, s: S, request: Request):
         await list_tools(body.url, body.transport, body.headers)
     except ConnectorError as e:
         raise HTTPException(400, f"Could not connect: {e}") from e
-    srv = s.db.create_mcp_server(body.model_dump(), admin["id"])
+    srv = s.db.create_mcp_server({**body.model_dump(), "org_id": admin["org_id"]}, admin["id"])
     srv = await s.connectors.refresh(srv["id"])
     audit.record(s.db, request, admin, "connector.created", target_type="connector", target_id=srv["id"],
                  target_label=srv["label"], url=srv["url"], headers=sorted(body.headers) or None,
@@ -97,7 +98,7 @@ async def create(body: ConnectorIn, admin: Admin, s: S, request: Request):
 
 @router.patch("/api/admin/connectors/{sid}")
 async def update(sid: str, body: ConnectorPatch, me: Admin, s: S, request: Request):
-    before = srv = _server(s, sid)
+    before = srv = _server(s, sid, me)
     fields = body.model_dump(exclude_none=True)
     if "disabled_tools" in fields:
         known = {t["name"] for t in srv["tool_list"] or []}
@@ -119,14 +120,14 @@ async def update(sid: str, body: ConnectorPatch, me: Admin, s: S, request: Reque
 
 
 @router.post("/api/admin/connectors/{sid}/refresh")
-async def refresh(sid: str, _: Admin, s: S):
-    _server(s, sid)
+async def refresh(sid: str, admin: Admin, s: S):
+    _server(s, sid, admin)
     return s.connectors.public(await s.connectors.refresh(sid), admin=True)
 
 
 @router.delete("/api/admin/connectors/{sid}", status_code=204)
 def delete(sid: str, me: Admin, s: S, request: Request):
-    srv = _server(s, sid)
+    srv = _server(s, sid, me)
     s.db.delete_mcp_server(sid)
     audit.record(s.db, request, me, "connector.deleted", target_type="connector", target_id=sid, target_label=srv["label"],
                  url=srv["url"])

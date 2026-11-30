@@ -42,7 +42,7 @@ export function HealthTab() {
     inFlight.current = true
     setBusy(true)
     try {
-      setReport(await api.admin.health())
+      setReport(await api.platform.health())
       setError(null)
     } catch (e) {
       setError(e instanceof Error ? e.message : 'Could not load the health report')

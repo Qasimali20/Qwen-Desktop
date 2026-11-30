@@ -8,6 +8,7 @@ export type Route =
   | { name: 'project'; id: string }
   | { name: 'projects' }
   | { name: 'admin' }
+  | { name: 'platform' }
   | { name: 'shortcuts' }
   | { name: 'skills' }
   | { name: 'developer' }
@@ -26,6 +27,7 @@ function parseRoute(path: string): Route {
   if (a === 'project' && b) return { name: 'project', id: b }
   if (a === 'projects') return { name: 'projects' }
   if (a === 'admin') return { name: 'admin' }
+  if (a === 'platform') return { name: 'platform' }
   if (a === 'shortcuts') return { name: 'shortcuts' }
   if (a === 'skills') return { name: 'skills' }
   if (a === 'developer') return { name: 'developer' }
@@ -39,6 +41,7 @@ function routePath(r: Route): string {
     case 'project': return `/project/${r.id}`
     case 'projects': return '/projects'
     case 'admin': return '/admin'
+    case 'platform': return '/platform'
     case 'shortcuts': return '/shortcuts'
     case 'skills': return '/skills'
     case 'developer': return '/developer'

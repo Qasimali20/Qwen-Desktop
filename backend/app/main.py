@@ -9,10 +9,10 @@ from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
 from .config import ROOT, get_settings
-from .prompts import seed_defaults
+from .prompts import seed_first_org
 from . import audit
-from .routers import (admin, auth, connectors, conversations, files, gateway, keys, meta, plans, projects, prompts,
-                      repos, shares, skills, voice, workspaces)
+from .routers import (admin, auth, connectors, conversations, files, gateway, keys, meta, plans, platform, projects,
+                      prompts, repos, shares, skills, voice, workspaces)
 from .state import State
 
 log = logging.getLogger(__name__)
@@ -23,7 +23,7 @@ async def lifespan(app: FastAPI):
     app.state.s = s = State(get_settings())
     s.unlink(s.db.purge_unsent_uploads())
     s.db.purge_expired_sessions()
-    seed_defaults(s.db)
+    seed_first_org(s.db)
     await s.kb.resume_pending()
     await s.sandbox.probe()
     await s.sandbox.cleanup_orphans()
@@ -43,7 +43,7 @@ async def lifespan(app: FastAPI):
 
 # The OpenAPI schema and docs are served to signed-in admins only (routers/admin.py), not publicly.
 app = FastAPI(title="Qwen Desktop", lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
-for r in (auth, admin, plans, meta, projects, repos, workspaces, prompts, skills, connectors, files, conversations, shares, voice,
+for r in (auth, admin, plans, platform, meta, projects, repos, workspaces, prompts, skills, connectors, files, conversations, shares, voice,
           keys, gateway):
     app.include_router(r.router)
 app.include_router(repos.by_id)

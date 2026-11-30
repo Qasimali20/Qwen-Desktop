@@ -24,7 +24,7 @@ class PasswordIn(BaseModel):
 
 @router.post("/login")
 async def login(body: LoginIn, request: Request, response: Response, s: S):
-    return await auth.login(s.db, s.throttle, request, response, body.username, body.password)
+    return _with_org(s, await auth.login(s.db, s.throttle, request, response, body.username, body.password))
 
 
 @router.post("/logout", status_code=204)
@@ -32,9 +32,14 @@ def logout(request: Request, response: Response, s: S):
     auth.logout(s.db, request, response)
 
 
+def _with_org(s, user: dict) -> dict:
+    org = s.db.get_org(user["org_id"])
+    return {**user, "org": {"id": org["id"], "name": org["name"]} if org else None}
+
+
 @router.get("/me")
-def me(user: User):
-    return user
+def me(user: User, s: S):
+    return _with_org(s, user)
 
 
 @router.post("/password", status_code=204)

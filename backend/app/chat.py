@@ -545,7 +545,8 @@ class ChatService:
                         extra_system.append(catalogue)
                         extra_tools[USE_SKILL.name] = USE_SKILL
                     if opts.connectors:
-                        mcp_tools, note = self.connectors.for_chat(opts.connectors)
+                        org = (self.db.get_user(conv["user_id"]) or {}).get("org_id")
+                        mcp_tools, note = self.connectors.for_chat(opts.connectors, org) if org else ({}, "")
                         extra_tools |= mcp_tools
                         if note:
                             extra_system.append(note)

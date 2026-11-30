@@ -3,6 +3,7 @@ import { CodeViewer } from './components/CodeViewer'
 import { useEffect, useState } from 'react'
 import { PanelLeftOpen, SquarePen } from 'lucide-react'
 import { AdminView } from './components/Admin'
+import { PlatformView } from './components/Platform'
 import { ArtifactPanel } from './components/ArtifactPanel'
 import { ChatView } from './components/ChatView'
 import { DeveloperView } from './components/Developer'
@@ -67,6 +68,7 @@ export function App() {
         {route.name === 'projects' && <ProjectsView />}
         {route.name === 'project' && <ProjectView id={route.id} />}
         {route.name === 'admin' && <AdminView />}
+        {route.name === 'platform' && <PlatformView />}
         {route.name === 'shortcuts' && <ShortcutsView />}
         {route.name === 'skills' && <SkillsView />}
         {route.name === 'developer' && <DeveloperView />}

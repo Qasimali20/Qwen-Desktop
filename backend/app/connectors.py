@@ -174,13 +174,15 @@ class ConnectorService:
                                                "disabled_tools": sorted(disabled & {t["name"] for t in tools})},
                                          touch=False)
 
-    def available(self) -> list[dict]:
-        return self.db.list_mcp_servers(enabled_only=True)
+    def available(self, org_id: str) -> list[dict]:
+        """Enabled connectors of one organisation (each organisation sees only its own)."""
+        return self.db.list_mcp_servers(org_id, enabled_only=True)
 
-    def for_chat(self, server_ids: list[str]) -> tuple[dict[str, Tool], str]:
-        """The tools of the servers a user switched on, plus the system-prompt note describing them."""
+    def for_chat(self, server_ids: list[str], org_id: str) -> tuple[dict[str, Tool], str]:
+        """The tools of the servers a user switched on, plus the system-prompt note describing them. Ids from
+        another organisation are ignored, whatever the user's settings say."""
         wanted = set(server_ids)
-        servers = [s for s in self.available() if s["id"] in wanted and s["tool_list"]]
+        servers = [s for s in self.available(org_id) if s["id"] in wanted and s["tool_list"]]
         tools: dict[str, Tool] = {}
         lines = []
         for s in servers:

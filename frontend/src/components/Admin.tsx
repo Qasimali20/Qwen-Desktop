@@ -5,8 +5,7 @@ import type { AdminUser, ApiKey, Usage } from '../api/types'
 import { useApp } from '../store/app'
 import { ActivityTab } from './AdminActivity'
 import { ConnectorsTab } from './AdminConnectors'
-import { HealthTab } from './AdminHealth'
-import { LimitsDialog, PlansTab } from './AdminPlans'
+import { LimitsDialog, OrgTab } from './AdminPlans'
 import { usageLine } from '../lib/usage'
 import { UsageBar } from './UsageMeter'
 
@@ -255,7 +254,7 @@ function KeysTab() {
 
 export function AdminView() {
   const { user, navigate } = useApp()
-  const [tab, setTab] = useState<'users' | 'plans' | 'health' | 'usage' | 'keys' | 'connectors' | 'activity'>('users')
+  const [tab, setTab] = useState<'users' | 'org' | 'usage' | 'keys' | 'connectors' | 'activity'>('users')
   const [users, setUsers] = useState<AdminUser[]>([])
   const [usage, setUsage] = useState<Usage | null>(null)
   const [days, setDays] = useState(30)
@@ -273,19 +272,17 @@ export function AdminView() {
   return (
     <div className="page">
       <div className="page-inner wide">
-        <div className="page-head"><h1>Admin</h1></div>
+        <div className="page-head"><h1>Admin</h1>{user?.org && <span className="muted page-sub">{user.org.name}</span>}</div>
         <div className="tabs">
           <button className={tab === 'users' ? 'on' : ''} onClick={() => setTab('users')}>Users</button>
-          <button className={tab === 'plans' ? 'on' : ''} onClick={() => setTab('plans')}>Plans</button>
-          <button className={tab === 'health' ? 'on' : ''} onClick={() => setTab('health')}>Health</button>
+          <button className={tab === 'org' ? 'on' : ''} onClick={() => setTab('org')}>Organisation</button>
           <button className={tab === 'usage' ? 'on' : ''} onClick={() => setTab('usage')}>Usage</button>
           <button className={tab === 'keys' ? 'on' : ''} onClick={() => setTab('keys')}>API keys</button>
           <button className={tab === 'connectors' ? 'on' : ''} onClick={() => setTab('connectors')}>Connectors</button>
           <button className={tab === 'activity' ? 'on' : ''} onClick={() => setTab('activity')}>Activity</button>
         </div>
         {tab === 'users' && <UsersTab users={users} reload={reload} />}
-        {tab === 'plans' && <PlansTab />}
-        {tab === 'health' && <HealthTab />}
+        {tab === 'org' && <OrgTab />}
         {tab === 'usage' && <UsageTab usage={usage} users={users} days={days} setDays={setDays} />}
         {tab === 'keys' && <KeysTab />}
         {tab === 'connectors' && <ConnectorsTab />}

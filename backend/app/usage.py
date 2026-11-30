@@ -56,8 +56,18 @@ def estimate_tokens(chars: int) -> int:
 
 def message(status: dict) -> str:
     reset = datetime.fromtimestamp(status["period_end"]).strftime("%-d %b")
+    if status.get("blocked_by") == "org":
+        return (f"Your organisation has used its monthly budget of {status['org']['budget']:,} tokens. It resets on "
+                f"{reset}; your administrator can contact us to raise it.")
     return (f"You've used your monthly limit of {status['limit']:,} tokens. It resets on {reset}; "
             "an admin can add tokens before then.")
+
+
+def _state(used: int, limit: int | None) -> tuple[str, float | None]:
+    if limit is None:
+        return "ok", None
+    pct = used / limit if limit > 0 else 1.0
+    return ("blocked" if used >= limit else "warn" if pct >= WARN_AT else "ok"), pct
 
 
 class UsageService:
@@ -85,40 +95,60 @@ class UsageService:
             return None if user["token_limit"] == UNLIMITED else int(user["token_limit"])
         return None if not plan or plan["monthly_tokens"] is None else int(plan["monthly_tokens"])
 
-    def _status(self, user: dict, used: int, granted: int, base: int | None, plan: dict | None,
+    def _status(self, user: dict, used: int, granted: int, plan: dict | None, org: dict | None, org_used: int,
                 start: float, end: float, label: str) -> dict:
+        base = self.base_limit(user, plan)
         limit = None if base is None else base + granted
-        if limit is None:
-            state, pct, remaining = "ok", None, None
-        else:
-            pct = used / limit if limit > 0 else 1.0
-            remaining = max(0, limit - used)
-            state = "blocked" if used >= limit else "warn" if pct >= WARN_AT else "ok"
+        state, pct = _state(used, limit)
+        org_budget = org.get("token_budget") if org else None
+        org_state, org_pct = _state(org_used, org_budget)
+        rank = {"ok": 0, "warn": 1, "blocked": 2}
+        worst = max(state, org_state, key=rank.__getitem__)
+        blocked_by = None if worst != "blocked" else "user" if state == "blocked" else "org"
         return {"period": label, "period_start": start, "period_end": end, "used": used, "limit": limit,
-                "base_limit": base, "granted": granted, "remaining": remaining,
-                "percent": None if pct is None else round(pct * 100, 1), "state": state,
+                "base_limit": base, "granted": granted,
+                "remaining": None if limit is None else max(0, limit - used),
+                "percent": None if pct is None else round(pct * 100, 1), "state": worst, "blocked_by": blocked_by,
                 "plan": {"id": plan["id"], "name": plan["name"]} if plan else None,
-                "personal_limit": user.get("token_limit")}
+                "personal_limit": user.get("token_limit"),
+                "org": None if not org else {"id": org["id"], "name": org["name"], "budget": org_budget,
+                                             "used": org_used, "state": org_state,
+                                             "percent": None if org_pct is None else round(org_pct * 100, 1)}}
+
+    def _plan_for(self, user: dict, org: dict | None, plans: dict[str, dict] | None = None) -> dict | None:
+        """The user's plan, else their organisation's default plan."""
+        get = (lambda pid: plans.get(pid) if pid else None) if plans is not None else self.db.get_plan
+        return get(user.get("plan_id")) or get((org or {}).get("default_plan_id"))
 
     def status(self, uid: str) -> dict:
         user = self.db.get_user(uid) or {"id": uid}
+        org = self.db.get_org(user.get("org_id"))
         start, end, label = period()
-        plan = self.db.get_plan(user.get("plan_id")) or self.db.default_plan()
         return self._status(user, self.db.used_since(uid, start), self.db.granted(uid, label),
-                            self.base_limit(user, plan), plan, start, end, label)
+                            self._plan_for(user, org), org,
+                            self.db.org_used_since(org["id"], start) if org else 0, start, end, label)
 
     def statuses(self, users: list[dict]) -> dict[str, dict]:
-        """Status for many users with four queries (admin user list)."""
+        """Status for many users with a handful of queries (admin user lists)."""
         start, end, label = period()
         used, granted = self.db.used_since_by_user(start), self.db.granted_by_user(label)
         plans = {p["id"]: p for p in self.db.list_plans()}
-        default = next((p for p in plans.values() if p["is_default"]), None)
+        orgs = {o["id"]: o for o in self.db.list_orgs()}
+        org_used = self.db.org_used_since_all(start)
         out = {}
         for u in users:
-            plan = plans.get(u.get("plan_id")) or default
-            out[u["id"]] = self._status(u, used.get(u["id"], 0), granted.get(u["id"], 0),
-                                        self.base_limit(u, plan), plan, start, end, label)
+            org = orgs.get(u.get("org_id"))
+            out[u["id"]] = self._status(u, used.get(u["id"], 0), granted.get(u["id"], 0), self._plan_for(u, org, plans),
+                                        org, org_used.get(u.get("org_id"), 0), start, end, label)
         return out
+
+    def org_status(self, oid: str) -> dict:
+        org = self.db.get_org(oid) or {}
+        start, end, label = period()
+        used = self.db.org_used_since(oid, start)
+        state, pct = _state(used, org.get("token_budget"))
+        return {"period": label, "period_start": start, "period_end": end, "used": used,
+                "budget": org.get("token_budget"), "state": state, "percent": None if pct is None else round(pct * 100, 1)}
 
     def check(self, uid: str) -> dict:
         """The user's status; raises CapExceeded when they have no tokens left this month."""

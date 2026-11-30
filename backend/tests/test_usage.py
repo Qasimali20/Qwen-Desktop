@@ -145,17 +145,33 @@ def test_stopped_stream_is_estimated_not_free():
 
 
 # ---------------------------------------------------------------- plans
-def test_one_default_plan_and_deleting_a_plan_moves_users_to_it(env):
+def test_deleting_a_plan_moves_users_to_their_orgs_default(env):
     db, svc, uid = env
+    org = db.get_org(db.get_user(uid)["org_id"])
+    unlimited = org["default_plan_id"]
     pro = db.create_plan({"name": "Pro", "monthly_tokens": 5000, "is_default": True})
-    assert [p["name"] for p in db.list_plans() if p["is_default"]] == ["Pro"]
+    assert [p["name"] for p in db.list_plans() if p["is_default"]] == ["Pro"]     # one catalogue default
     team = db.create_plan({"name": "Team", "monthly_tokens": 100})
+    db.update_org(org["id"], {}, [unlimited, team["id"]])
     db.update_user(uid, {"plan_id": team["id"]})
     db.delete_plan(team["id"])
     assert db.get_user(uid)["plan_id"] is None
-    assert svc.status(uid)["plan"]["id"] == pro["id"] and svc.status(uid)["limit"] == 5000
-    db.delete_plan(pro["id"])                                                       # the default: refused
+    assert svc.status(uid)["plan"]["id"] == unlimited and svc.status(uid)["limit"] is None
+    db.delete_plan(pro["id"])                                                       # the catalogue default: refused
     assert db.get_plan(pro["id"])
+
+
+def test_deleting_an_orgs_default_plan_falls_back_to_the_catalogue_default(env):
+    db, svc, uid = env
+    starter = db.create_plan({"name": "Starter", "monthly_tokens": 700})
+    oid = db.get_user(uid)["org_id"]
+    db.update_org(oid, {"default_plan_id": starter["id"]}, [starter["id"]])
+    assert svc.status(uid)["limit"] == 700
+    db.delete_plan(starter["id"])
+    org = db.get_org(oid)
+    assert org["default_plan_id"] == db.default_plan()["id"]
+    assert org["default_plan_id"] in db.org_plan_ids(oid)
+    assert svc.status(uid)["limit"] is None
 
 
 def test_seed_runs_once(env):

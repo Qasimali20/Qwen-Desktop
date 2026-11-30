@@ -53,9 +53,9 @@ def create_prompt(body: PromptIn, user: User, s: S, request: Request):
     owner = None if body.scope == "team" else user["id"]
     if owner is None and user["role"] != "admin":
         raise HTTPException(403, "Only admins can create team shortcuts")
-    if s.db.prompt_command_taken(owner, body.command):
+    if s.db.prompt_command_taken(owner, user["org_id"], body.command):
         raise HTTPException(409, f"/{body.command} already exists")
-    p = s.db.create_prompt(owner, body.command, body.title, body.description, body.body)
+    p = s.db.create_prompt(owner, user["org_id"], body.command, body.title, body.description, body.body)
     if owner is None:
         audit.record(s.db, request, user, "shortcut.created", target_type="shortcut", target_id=p["id"],
                      target_label=f"/{p['command']}")
@@ -66,7 +66,8 @@ def create_prompt(body: PromptIn, user: User, s: S, request: Request):
 def update_prompt(prompt_id: str, body: PromptPatch, user: User, s: S, request: Request):
     p = _editable(s, prompt_id, user)
     fields = body.model_dump(exclude_none=True)
-    if "command" in fields and s.db.prompt_command_taken(p["owner_id"], fields["command"], exclude=prompt_id):
+    if "command" in fields and s.db.prompt_command_taken(p["owner_id"], user["org_id"], fields["command"],
+                                                         exclude=prompt_id):
         raise HTTPException(409, f"/{fields['command']} already exists")
     updated = s.db.update_prompt(prompt_id, fields)
     if p["owner_id"] is None:

@@ -107,11 +107,18 @@ async def login(db: Database, throttle: LoginThrottle, request: Request, respons
     if not row or not ok or row["disabled"]:
         throttle.fail(*keys)
         reason = "unknown user" if not row else "wrong password" if not ok else "account disabled"
-        audit.record(db, request, row and {"id": row["id"], "username": row["username"]}, "auth.login_failed",
+        audit.record(db, request, row and {"id": row["id"], "username": row["username"], "org_id": row["org_id"]},
+                     "auth.login_failed",
                      actor_name=(row["username"] if row else username.strip()[:64]) or "?", reason=reason)
         raise HTTPException(401, "Incorrect username or password")
     throttle.reset(*keys)
-    audit.record(db, request, {"id": row["id"], "username": row["username"]}, "auth.login")
+    org = db.get_org(row["org_id"])
+    if not org or org["status"] != "active":
+        # Only after the password checked out, so this reveals nothing to someone guessing passwords.
+        audit.record(db, request, {"id": row["id"], "username": row["username"], "org_id": row["org_id"]},
+                     "auth.login_failed", reason="organisation suspended")
+        raise HTTPException(403, "Your organisation's access is suspended. Please contact your administrator.")
+    audit.record(db, request, {"id": row["id"], "username": row["username"], "org_id": row["org_id"]}, "auth.login")
     token = secrets.token_urlsafe(32)
     db.create_session(_digest(token), row["id"], SESSION_TTL, ip, request.headers.get("user-agent", "")[:300])
     set_cookie(request, response, token)
@@ -163,5 +170,12 @@ def require_admin(user: Annotated[dict, Depends(current_user)]) -> dict:
     return user
 
 
+def require_platform_admin(user: Annotated[dict, Depends(current_user)]) -> dict:
+    if not user.get("platform_admin"):
+        raise HTTPException(403, "Platform admin only")
+    return user
+
+
 User = Annotated[dict, Depends(current_user)]
-Admin = Annotated[dict, Depends(require_admin)]
+Admin = Annotated[dict, Depends(require_admin)]                    # an admin of their own organisation
+PlatformAdmin = Annotated[dict, Depends(require_platform_admin)]  # manages organisations, plans, the servers

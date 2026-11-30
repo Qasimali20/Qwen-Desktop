@@ -10,13 +10,14 @@ const CATEGORIES: { id: string; label: string }[] = [
   { id: 'auth', label: 'Sign-ins' },
   { id: 'user', label: 'Users' },
   { id: 'plan', label: 'Plans' },
+  { id: 'org', label: 'Organisations' },
   { id: 'api_key', label: 'API keys' },
   { id: 'connector', label: 'Connectors' },
   { id: 'skill', label: 'Team skills' },
   { id: 'shortcut', label: 'Team shortcuts' },
 ]
 
-const FIELD: Record<string, string> = { monthly_tokens: 'monthly tokens', token_limit: 'personal limit', plan: 'plan', is_default: 'default', display_name: 'name', disabled: 'disabled', role: 'role', label: 'name', url: 'URL', transport: 'transport', enabled: 'enabled', description: 'description' }
+const FIELD: Record<string, string> = { token_budget: 'budget', status: 'status', default_plan_id: 'default plan', plans: 'plans', monthly_tokens: 'monthly tokens', token_limit: 'personal limit', plan: 'plan', is_default: 'default', display_name: 'name', disabled: 'disabled', role: 'role', label: 'name', url: 'URL', transport: 'transport', enabled: 'enabled', description: 'description' }
 
 const fmtVal = (v: unknown) => (typeof v === 'boolean' ? (v ? 'yes' : 'no') : v === -1 ? 'unlimited' : v === null || v === undefined ? '—'
   : typeof v === 'number' ? formatTokens(v) : String(v))
@@ -57,6 +58,10 @@ function describe(e: ActivityEntry): { text: string; details: string[]; alert?: 
     case 'plan.deleted': return {
       text: `deleted plan ${t}`, alert: true, details: d.users_moved_to_default ? [`${d.users_moved_to_default} user(s) moved to the default plan`] : [],
     }
+    case 'org.created': return { text: `created organisation ${t}`, details: [`first admin: ${d.admin}`, d.budget == null ? 'no budget limit' : `budget ${formatTokens(Number(d.budget))} / month`] }
+    case 'org.updated': return { text: `changed organisation ${t}`, details: changesText(d.changes) }
+    case 'org.suspended': return { text: `suspended organisation ${t}`, alert: true, details: [] }
+    case 'org.reactivated': return { text: `reactivated organisation ${t}`, details: [] }
     case 'api_key.revoked': return { text: `revoked API key ${t}`, details: d.prefix ? [`${d.prefix}…`] : [] }
     case 'connector.created': return {
       text: `added connector ${t}`,
@@ -85,8 +90,10 @@ function when(ts: number): string {
     : d.toLocaleString([], { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' })
 }
 
-export function ActivityTab() {
+/** An organisation's activity (its admins), or everything across organisations (`platform`). */
+export function ActivityTab({ platform = false }: { platform?: boolean }) {
   const notify = useApp((s) => s.notify)
+  const fetchPage = platform ? api.platform.activity : api.admin.activity
   const [category, setCategory] = useState('')
   const [q, setQ] = useState('')
   const [query, setQuery] = useState('')
@@ -102,21 +109,21 @@ export function ActivityTab() {
 
   useEffect(() => {
     let live = true
-    api.admin.activity({ category, q: query })
+    fetchPage({ category, q: query })
       .then((r) => { if (live) { setItems(r.items); setNext(r.next) } })
       .catch((e) => notify((e as Error).message))
     return () => { live = false }
-  }, [category, query, notify])
+  }, [category, query, notify, fetchPage])
 
   const more = useCallback(async () => {
     if (!next) return
     setLoadingMore(true)
     try {
-      const r = await api.admin.activity({ category, q: query, before: next })
+      const r = await fetchPage({ category, q: query, before: next })
       setItems((cur) => [...(cur ?? []), ...r.items])
       setNext(r.next)
     } catch (e) { notify((e as Error).message) } finally { setLoadingMore(false) }
-  }, [next, category, query, notify])
+  }, [next, category, query, notify, fetchPage])
 
   return (
     <>
@@ -136,13 +143,14 @@ export function ActivityTab() {
       {!items ? <Loader2 className="spin" /> : (
         <div className="table-wrap admin-table">
           <table className="activity-table">
-            <thead><tr><th>When</th><th>Who</th><th>What</th><th>From</th></tr></thead>
+            <thead><tr><th>When</th>{platform && <th>Organisation</th>}<th>Who</th><th>What</th><th>From</th></tr></thead>
             <tbody>
               {items.map((e) => {
                 const d = describe(e)
                 return (
                   <tr key={e.id} className={d.alert ? 'alert' : ''}>
                     <td className="muted nowrap" title={new Date(e.at * 1000).toLocaleString()}>{when(e.at)}</td>
+                    {platform && <td className="nowrap muted">{e.org_name ?? 'Platform'}</td>}
                     <td className="nowrap"><strong>{e.actor_name}</strong></td>
                     <td>
                       <span className="activity-text">{d.alert && <AlertTriangle size={13} />} {d.text}</span>
@@ -152,7 +160,7 @@ export function ActivityTab() {
                   </tr>
                 )
               })}
-              {!items.length && <tr><td colSpan={4} className="muted">Nothing recorded{category || query ? ' for this filter' : ' yet'}.</td></tr>}
+              {!items.length && <tr><td colSpan={platform ? 5 : 4} className="muted">Nothing recorded{category || query ? ' for this filter' : ' yet'}.</td></tr>}
             </tbody>
           </table>
         </div>

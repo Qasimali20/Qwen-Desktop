@@ -70,12 +70,18 @@ def expand(template: str, text: str) -> str:
     return f"{template.strip()}\n\n{text}".strip()
 
 
-def seed_defaults(db: Database) -> None:
-    """Install the default team shortcuts once; admins may edit or delete them afterwards."""
-    if db.meta_get(SEEDED_KEY):
-        return
+def seed_defaults(db: Database, org_id: str) -> None:
+    """Install the default team shortcuts in an organisation (when it is created, and once for the first one);
+    its admins may edit or delete them afterwards."""
     for command, title, description, body in DEFAULTS:
-        db.seed_team_prompt(command, title, description, body)
+        db.seed_team_prompt(org_id, command, title, description, body)
+
+
+def seed_first_org(db: Database) -> None:
+    """Pre-tenancy installs seeded their shortcuts already (SEEDED_KEY); a fresh install seeds its first org once."""
+    if db.meta_get(SEEDED_KEY) or not (org := db.first_org_id()):
+        return
+    seed_defaults(db, org)
     db.meta_set(SEEDED_KEY, "1")
 
 

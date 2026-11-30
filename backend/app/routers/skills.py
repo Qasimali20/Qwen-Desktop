@@ -33,10 +33,10 @@ def _public(sk: Skill, user: dict) -> dict:
     return sk.public(editable=editable)
 
 
-def _check_name(s, owner: str | None, name: str, exclude: str | None = None) -> None:
+def _check_name(s, owner: str | None, org_id: str, name: str, exclude: str | None = None) -> None:
     if name in s.skills.builtin_names():
         raise HTTPException(409, f"'{name}' is a built-in skill; choose another name")
-    if s.db.skill_name_taken(owner, name, exclude=exclude):
+    if s.db.skill_name_taken(owner, org_id, name, exclude=exclude):
         raise HTTPException(409, f"A skill named '{name}' already exists")
 
 
@@ -61,8 +61,9 @@ def create_skill(body: SkillIn, user: User, s: S, request: Request):
     owner = None if body.scope == "team" else user["id"]
     if owner is None and user["role"] != "admin":
         raise HTTPException(403, "Only admins can create team skills")
-    _check_name(s, owner, body.name)
-    r = s.db.create_skill(owner, body.name, body.title.strip(), body.description.strip(), body.body.strip())
+    _check_name(s, owner, user["org_id"], body.name)
+    r = s.db.create_skill(owner, user["org_id"], body.name, body.title.strip(), body.description.strip(),
+                          body.body.strip())
     if owner is None:
         audit.record(s.db, request, user, "skill.created", target_type="skill", target_id=r["id"], target_label=r["title"],
                      name=r["name"])
@@ -74,7 +75,7 @@ def update_skill(skill_id: str, body: SkillPatch, user: User, s: S, request: Req
     r = _editable(s, skill_id, user)
     fields = {k: v.strip() for k, v in body.model_dump(exclude_none=True).items()}
     if "name" in fields and fields["name"] != r["name"]:
-        _check_name(s, r["owner_id"], fields["name"], exclude=skill_id)
+        _check_name(s, r["owner_id"], user["org_id"], fields["name"], exclude=skill_id)
     s.db.update_skill(skill_id, fields)
     if r["owner_id"] is None:
         audit.record(s.db, request, user, "skill.updated", target_type="skill", target_id=skill_id,

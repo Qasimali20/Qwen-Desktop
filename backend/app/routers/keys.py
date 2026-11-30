@@ -38,14 +38,14 @@ def revoke_key(kid: str, user: User, s: S):
 
 
 @router.get("/admin/keys")
-def admin_list_keys(_: Admin, s: S):
-    return s.db.list_api_keys()
+def admin_list_keys(me: Admin, s: S):
+    return s.db.list_api_keys(org_id=me["org_id"])
 
 
 @router.delete("/admin/keys/{kid}", status_code=204)
 def admin_revoke_key(kid: str, me: Admin, s: S, request: Request):
-    key = next((k for k in s.db.list_api_keys() if k["id"] == kid), None)
-    if not s.db.revoke_api_key(kid):
+    key = next((k for k in s.db.list_api_keys(org_id=me["org_id"]) if k["id"] == kid), None)
+    if not key or not s.db.revoke_api_key(kid, org_id=me["org_id"]):
         raise HTTPException(404, "Key not found")
     audit.record(s.db, request, me, "api_key.revoked", target_type="api_key", target_id=kid,
                  target_label=key and f"{key['username']} / {key['name']}", prefix=key and key["prefix"])

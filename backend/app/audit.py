@@ -21,12 +21,21 @@ def client_ip(request: Request | None) -> str | None:
     return request.client.host if request is not None and request.client else None
 
 
+_FROM_ACTOR = object()
+
+
 def record(db: Database, request: Request | None, actor: dict | None, action: str, *,
            target_type: str | None = None, target_id: str | None = None, target_label: str | None = None,
-           actor_name: str | None = None, **details: Any) -> None:
-    """Write one entry. Never raises: a logging failure must not fail the action being logged."""
+           actor_name: str | None = None, org_id: Any = _FROM_ACTOR, **details: Any) -> None:
+    """Write one entry. Never raises: a logging failure must not fail the action being logged.
+
+    The entry belongs to the actor's organisation (its admins see it) unless `org_id` is given; platform-level
+    actions (managing organisations, the plan catalogue) pass org_id=None and are visible to platform admins only."""
     try:
+        if org_id is _FROM_ACTOR:
+            org_id = (actor or {}).get("org_id") or ((db.get_user(actor["id"]) or {}).get("org_id") if actor else None)
         db.add_audit({
+            "org_id": org_id,
             "actor_id": actor["id"] if actor else None,
             "actor_name": actor_name or (actor["username"] if actor else "unknown"),
             "action": action, "target_type": target_type, "target_id": target_id, "target_label": target_label,

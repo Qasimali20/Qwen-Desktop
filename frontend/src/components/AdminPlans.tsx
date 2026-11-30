@@ -2,7 +2,7 @@ import { useCallback, useEffect, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { Loader2, Pencil, Plus, Star, Trash2, X } from 'lucide-react'
 import { api } from '../api/client'
-import type { AdminUser, Plan } from '../api/types'
+import type { AdminUser, Org, Plan } from '../api/types'
 import { formatTokens, shortDate } from '../lib/text'
 import { useApp } from '../store/app'
 import { parseTokens, usageLine } from '../lib/usage'
@@ -27,8 +27,8 @@ function PlanForm({ plan, onDone }: { plan?: Plan; onDone: () => void }) {
       setBusy(true)
       try {
         const body = { name: name.trim(), description: description.trim(), monthly_tokens: parsed, is_default: isDefault }
-        if (plan) await api.admin.updatePlan(plan.id, body)
-        else await api.admin.createPlan(body)
+        if (plan) await api.platform.updatePlan(plan.id, body)
+        else await api.platform.createPlan(body)
         onDone()
       } catch (err) { notify((err as Error).message) } finally { setBusy(false) }
     }}>
@@ -38,7 +38,7 @@ function PlanForm({ plan, onDone }: { plan?: Plan; onDone: () => void }) {
           aria-invalid={invalid} className={invalid ? 'invalid' : ''} />
         <input placeholder="Description (optional)" value={description} onChange={(e) => setDescription(e.target.value)} maxLength={300} />
         <label className="check"><input type="checkbox" checked={isDefault} disabled={!!plan?.is_default}
-          onChange={(e) => setIsDefault(e.target.checked)} /> Default plan for users without one</label>
+          onChange={(e) => setIsDefault(e.target.checked)} /> Default for new organisations</label>
       </div>
       <p className="muted small">{invalid ? 'Use a number, optionally with k, M or B (e.g. 500k, 5M).'
         : parsed === null ? 'Unlimited: no monthly cap.' : `${parsed.toLocaleString()} tokens per user per month.`}</p>
@@ -52,11 +52,12 @@ function PlanForm({ plan, onDone }: { plan?: Plan; onDone: () => void }) {
   )
 }
 
+/** Platform console: the plan catalogue. */
 export function PlansTab() {
   const notify = useApp((s) => s.notify)
   const [plans, setPlans] = useState<Plan[] | null>(null)
   const [editing, setEditing] = useState<Plan | 'new' | null>(null)
-  const load = useCallback(() => { void api.admin.plans().then(setPlans).catch((e) => notify((e as Error).message)) }, [notify])
+  const load = useCallback(() => { void api.platform.plans().then(setPlans).catch((e) => notify((e as Error).message)) }, [notify])
   useEffect(load, [load])
   if (!plans) return <Loader2 className="spin" />
   return (
@@ -66,26 +67,27 @@ export function PlansTab() {
         {!editing && <button className="btn primary sm" onClick={() => setEditing('new')}><Plus size={14} /> New plan</button>}
       </div>
       <p className="muted small plans-intro">
-        Each user gets their plan's monthly token allowance (input + output, across chat and API). Limits reset on the 1st.
-        You can give anyone a personal limit or extra tokens for the month from the Users tab.
+        The plan catalogue. Each organisation is allowed some of these plans and picks its default; its admins assign them
+        to their users. A plan is a monthly token allowance per user (input + output, chat and API), reset on the 1st.
       </p>
       {editing && <PlanForm plan={editing === 'new' ? undefined : editing} onDone={() => { setEditing(null); load() }} />}
       <div className="table-wrap admin-table">
         <table>
-          <thead><tr><th>Plan</th><th>Monthly tokens</th><th>Users</th><th /></tr></thead>
+          <thead><tr><th>Plan</th><th>Monthly tokens</th><th>Organisations</th><th>Users</th><th /></tr></thead>
           <tbody>
             {plans.map((p) => (
               <tr key={p.id}>
                 <td><strong>{p.name}</strong>{!!p.is_default && <span className="badge accent plan-default"><Star size={11} /> Default</span>}
                   {p.description && <div className="muted small">{p.description}</div>}</td>
                 <td>{planLimit(p)}</td>
+                <td>{p.orgs ?? 0}</td>
                 <td>{p.users}</td>
                 <td className="row-actions">
                   <button className="icon-btn sm" title="Edit plan" onClick={() => setEditing(p)}><Pencil size={14} /></button>
                   {!p.is_default && (
                     <button className="icon-btn sm danger" title="Delete plan" onClick={async () => {
-                      if (!confirm(`Delete the ${p.name} plan? Its ${p.users} user(s) move to the default plan.`)) return
-                      try { await api.admin.deletePlan(p.id); load() } catch (e) { notify((e as Error).message) }
+                      if (!confirm(`Delete the ${p.name} plan? Its ${p.users} user(s) move to their organisation's default plan.`)) return
+                      try { await api.platform.deletePlan(p.id); load() } catch (e) { notify((e as Error).message) }
                     }}><Trash2 size={14} /></button>
                   )}
                 </td>
@@ -113,7 +115,7 @@ export function LimitsDialog({ user, onClose }: { user: AdminUser; onClose: (cha
   const [status, setStatus] = useState(user.usage)
   const [changed, setChanged] = useState(false)
   useEffect(() => { void api.admin.plans().then(setPlans) }, [])
-  const def = plans.find((p) => p.is_default)
+  const def = plans.find((p) => p.org_default)
   const chosen = plans.find((p) => p.id === planId) ?? def
   const customTokens = parseTokens(custom)
   const grantTokens = parseTokens(grant)
@@ -182,5 +184,49 @@ export function LimitsDialog({ user, onClose }: { user: AdminUser; onClose: (cha
       </div>
     </div>,
     document.body,
+  )
+}
+
+/** Organisation admins: this month's organisation budget and the plans they can assign (set by the platform). */
+export function OrgTab() {
+  const { user, notify } = useApp()
+  const [plans, setPlans] = useState<Plan[] | null>(null)
+  const [org, setOrg] = useState<Org['usage'] | null>(null)
+  useEffect(() => {
+    void Promise.all([api.admin.plans(), api.admin.usage(30)]).then(([p, u]) => { setPlans(p); setOrg(u.org) })
+      .catch((e) => notify((e as Error).message))
+  }, [notify])
+  if (!plans || !org) return <Loader2 className="spin" />
+  return (
+    <>
+      <div className="section-head"><h3>{user?.org?.name ?? 'Organisation'}</h3></div>
+      <div className="card org-budget">
+        <h4 className="card-title">Token budget this month</h4>
+        {org.budget !== null && <div className={`usage-bar ${org.state}`}><span style={{ width: `${Math.min(100, org.percent ?? 0)}%` }} /></div>}
+        <p className={org.state !== 'ok' ? `usage-${org.state}` : ''}>
+          {formatTokens(org.used)} used{org.budget === null ? ' · no organisation-wide limit' : ` of ${formatTokens(org.budget)}`}
+          {org.budget !== null && <> · resets {shortDate(org.period_end)}</>}
+        </p>
+        <p className="muted small">The budget covers everyone in the organisation (chat, API and IDE use). When it runs out, nobody here
+          can send until it resets, whatever their personal limit. To change it, contact your platform provider.</p>
+      </div>
+      <div className="section-head"><h3>Plans you can assign</h3></div>
+      <div className="table-wrap admin-table">
+        <table>
+          <thead><tr><th>Plan</th><th>Monthly tokens per user</th><th>Users</th></tr></thead>
+          <tbody>
+            {plans.map((p) => (
+              <tr key={p.id}>
+                <td><strong>{p.name}</strong>{!!p.org_default && <span className="badge accent plan-default"><Star size={11} /> Default</span>}
+                  {p.description && <div className="muted small">{p.description}</div>}</td>
+                <td>{planLimit(p)}</td>
+                <td>{p.users}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+      <p className="muted small">Assign plans, personal limits and extra tokens to people from the Users tab (gauge button).</p>
+    </>
   )
 }

@@ -125,7 +125,6 @@ CREATE TABLE IF NOT EXISTS prompts (
     created_at REAL NOT NULL,
     updated_at REAL NOT NULL
 );
-CREATE UNIQUE INDEX IF NOT EXISTS ux_prompts_cmd ON prompts(COALESCE(owner_id, ''), command);
 
 -- Personal API keys for the OpenAI/Anthropic-compatible gateway. Only a SHA-256 of the key is stored.
 CREATE TABLE IF NOT EXISTS api_keys (
@@ -256,7 +255,6 @@ CREATE TABLE IF NOT EXISTS skills (
     created_at REAL NOT NULL,
     updated_at REAL NOT NULL
 );
-CREATE UNIQUE INDEX IF NOT EXISTS ux_skills_name ON skills(COALESCE(owner_id, ''), name);
 
 -- MCP servers (remote, streamable HTTP or SSE) added by admins. Their tools are offered to the model in
 -- chats where the user switched the server on. headers hold credentials and are never returned by the API.
@@ -333,6 +331,25 @@ CREATE TABLE IF NOT EXISTS token_grants (
     at REAL NOT NULL
 );
 CREATE INDEX IF NOT EXISTS ix_grants_user ON token_grants(user_id, period);
+
+-- Customer organisations (multi-tenancy). Every user belongs to one; everything shared "with the team"
+-- (projects, team skills and shortcuts, connectors, share links, activity, usage) is shared within it.
+CREATE TABLE IF NOT EXISTS organizations (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    slug TEXT NOT NULL UNIQUE COLLATE NOCASE,
+    status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'suspended')),
+    token_budget INTEGER,             -- monthly tokens for the whole organisation; NULL = unlimited
+    default_plan_id TEXT REFERENCES plans(id) ON DELETE SET NULL,
+    created_at REAL NOT NULL,
+    updated_at REAL NOT NULL
+);
+-- Plans an organisation's admins may assign (the catalogue itself is managed by platform admins).
+CREATE TABLE IF NOT EXISTS org_plans (
+    org_id TEXT NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
+    plan_id TEXT NOT NULL REFERENCES plans(id) ON DELETE CASCADE,
+    PRIMARY KEY (org_id, plan_id)
+);
 """
 
 # Columns added after the first release; applied idempotently on start-up.
@@ -357,10 +374,28 @@ MIGRATIONS = [
     # that replaces the plan's (NULL = use the plan; -1 = unlimited).
     ("users", "plan_id", "TEXT REFERENCES plans(id) ON DELETE SET NULL"),
     ("users", "token_limit", "INTEGER"),
+    # Multi-tenancy: the organisation of every user and of everything shared within one.
+    ("users", "org_id", "TEXT REFERENCES organizations(id) ON DELETE CASCADE"),
+    ("users", "platform_admin", "INTEGER NOT NULL DEFAULT 0"),
+    ("projects", "org_id", "TEXT REFERENCES organizations(id) ON DELETE CASCADE"),
+    ("prompts", "org_id", "TEXT REFERENCES organizations(id) ON DELETE CASCADE"),
+    ("skills", "org_id", "TEXT REFERENCES organizations(id) ON DELETE CASCADE"),
+    ("mcp_servers", "org_id", "TEXT REFERENCES organizations(id) ON DELETE CASCADE"),
+    ("audit_log", "org_id", "TEXT"),          # NULL = platform-level (organisation management, unknown users)
+    ("usage_ledger", "org_id", "TEXT"),       # no FK: like the ledger itself, kept for platform reporting
 ]
 TEAM_ACCESS = ("none", "view", "edit")
 POST_MIGRATION_INDEXES = """
 CREATE INDEX IF NOT EXISTS ix_conv_user ON conversations(user_id, updated_at DESC);
+CREATE INDEX IF NOT EXISTS ix_users_org ON users(org_id);
+CREATE INDEX IF NOT EXISTS ix_proj_org ON projects(org_id);
+CREATE INDEX IF NOT EXISTS ix_audit_org ON audit_log(org_id, at);
+CREATE INDEX IF NOT EXISTS ix_ledger_org_ts ON usage_ledger(org_id, ts);
+-- Team shortcut commands and team skill names are unique per organisation (personal ones per owner).
+DROP INDEX IF EXISTS ux_prompts_cmd;
+DROP INDEX IF EXISTS ux_skills_name;
+CREATE UNIQUE INDEX IF NOT EXISTS ux_prompts_cmd_org ON prompts(COALESCE(owner_id, 'org:' || COALESCE(org_id, '')), command);
+CREATE UNIQUE INDEX IF NOT EXISTS ux_skills_name_org ON skills(COALESCE(owner_id, 'org:' || COALESCE(org_id, '')), name);
 CREATE INDEX IF NOT EXISTS ix_proj_user ON projects(user_id);
 CREATE INDEX IF NOT EXISTS ix_att_user ON attachments(user_id);
 """
@@ -402,11 +437,129 @@ class Database:
         self._migrate()
 
     def _migrate(self) -> None:
-        for table, col, decl in MIGRATIONS:
-            cols = {r[1] for r in self._c.execute(f"PRAGMA table_info({table})")}
-            if col not in cols:
-                self._c.execute(f"ALTER TABLE {table} ADD COLUMN {col} {decl}")
+        # Both server processes start at once: take the write lock before looking at the schema, so the second one
+        # waits and then finds the columns already added (checking first and altering after races).
+        self._c.execute("BEGIN IMMEDIATE")
+        try:
+            for table, col, decl in MIGRATIONS:
+                cols = {r[1] for r in self._c.execute(f"PRAGMA table_info({table})")}
+                if col not in cols:
+                    self._c.execute(f"ALTER TABLE {table} ADD COLUMN {col} {decl}")
+            self._c.execute("COMMIT")
+        except BaseException:
+            self._c.execute("ROLLBACK")
+            raise
         self._c.executescript(POST_MIGRATION_INDEXES)
+        self._ensure_tenancy()
+
+    def _ensure_tenancy(self) -> None:
+        """Before multi-tenancy everything belonged to one company. On the first start with organisations, that data
+        becomes the first organisation and the existing admins become platform admins. Later, a user created
+        without an organisation (CLI) joins the first one. One IMMEDIATE transaction: safe with two processes."""
+        with self._lock:
+            self._c.execute("BEGIN IMMEDIATE")
+            try:
+                if not self._c.execute("SELECT 1 FROM users WHERE org_id IS NULL LIMIT 1").fetchone():
+                    self._c.execute("COMMIT")
+                    return
+                first = self._c.execute("SELECT id FROM organizations ORDER BY created_at LIMIT 1").fetchone()
+                if first:
+                    org = first[0]
+                else:
+                    org, t = new_id(), now()
+                    plan = self._c.execute("SELECT id FROM plans WHERE is_default = 1").fetchone()
+                    self._c.execute("INSERT INTO organizations(id, name, slug, default_plan_id, created_at, updated_at) "
+                                    "VALUES (?, 'Default organisation', 'default', ?, ?, ?)",
+                                    (org, plan[0] if plan else None, t, t))
+                    self._c.execute("INSERT INTO org_plans(org_id, plan_id) SELECT ?, id FROM plans", (org,))
+                    for table in ("mcp_servers", "audit_log"):
+                        self._c.execute(f"UPDATE {table} SET org_id = ? WHERE org_id IS NULL", (org,))
+                    self._c.execute("UPDATE users SET platform_admin = 1 WHERE role = 'admin'")
+                self._c.execute("UPDATE users SET org_id = ? WHERE org_id IS NULL", (org,))
+                for table, owner in (("projects", "user_id"), ("prompts", "owner_id"), ("skills", "owner_id"),
+                                     ("usage_ledger", "user_id")):
+                    self._c.execute(f"UPDATE {table} SET org_id = COALESCE((SELECT org_id FROM users u WHERE "
+                                    f"u.id = {table}.{owner}), ?) WHERE org_id IS NULL", (org,))
+                self._c.execute("COMMIT")
+            except BaseException:
+                self._c.execute("ROLLBACK")
+                raise
+
+    # -- organisations ----------------------------------------------------------
+    ORG_OF = "(SELECT org_id FROM users WHERE id = ?)"     # SQL fragment: the organisation of a user id
+
+    def list_orgs(self) -> list[dict]:
+        return self._all("SELECT o.*, (SELECT COUNT(*) FROM users u WHERE u.org_id = o.id) AS users, "
+                         "(SELECT COUNT(*) FROM users u WHERE u.org_id = o.id AND u.role = 'admin') AS admins "
+                         "FROM organizations o ORDER BY o.created_at")
+
+    def get_org(self, org_id: str | None) -> dict | None:
+        return self._one("SELECT * FROM organizations WHERE id = ?", (org_id,)) if org_id else None
+
+    def _create_first_org(self) -> str:
+        """A fresh install's first organisation, on the platform's default plan (if plans exist yet)."""
+        plan = self.default_plan()
+        return self.create_org("Default organisation", "default", None, [plan["id"]] if plan else [],
+                               plan["id"] if plan else None)["id"]
+
+    def first_org_id(self) -> str | None:
+        r = self._one("SELECT id FROM organizations ORDER BY created_at LIMIT 1")
+        return r["id"] if r else None
+
+    def org_slug_taken(self, slug: str, exclude: str | None = None) -> bool:
+        return self._one("SELECT 1 FROM organizations WHERE slug = ? AND id IS NOT ?", (slug, exclude)) is not None
+
+    def create_org(self, name: str, slug: str, token_budget: int | None, plan_ids: list[str],
+                   default_plan_id: str | None) -> dict:
+        oid, t = new_id(), now()
+        with self._lock:
+            self._c.execute("BEGIN")
+            try:
+                self._c.execute("INSERT INTO organizations(id, name, slug, token_budget, default_plan_id, created_at, "
+                                "updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                                (oid, name, slug, token_budget, default_plan_id, t, t))
+                self._c.executemany("INSERT OR IGNORE INTO org_plans(org_id, plan_id) VALUES (?, ?)",
+                                    [(oid, p) for p in plan_ids])
+                self._c.execute("COMMIT")
+            except BaseException:
+                self._c.execute("ROLLBACK")
+                raise
+        return self.get_org(oid)
+
+    def update_org(self, oid: str, fields: dict, plan_ids: list[str] | None = None) -> dict:
+        with self._lock:
+            self._c.execute("BEGIN")
+            try:
+                if fields:
+                    cols = {**fields, "updated_at": now()}
+                    self._c.execute(f"UPDATE organizations SET {', '.join(f'{k} = ?' for k in cols)} WHERE id = ?",
+                                    (*cols.values(), oid))
+                if plan_ids is not None:
+                    self._c.execute("DELETE FROM org_plans WHERE org_id = ?", (oid,))
+                    self._c.executemany("INSERT INTO org_plans(org_id, plan_id) VALUES (?, ?)", [(oid, p) for p in plan_ids])
+                    # Users on a plan that is no longer allowed fall back to the organisation's default plan.
+                    self._c.execute("UPDATE users SET plan_id = NULL WHERE org_id = ? AND plan_id IS NOT NULL AND "
+                                    "plan_id NOT IN (SELECT plan_id FROM org_plans WHERE org_id = ?)", (oid, oid))
+                self._c.execute("COMMIT")
+            except BaseException:
+                self._c.execute("ROLLBACK")
+                raise
+        return self.get_org(oid)
+
+    def delete_org_sessions(self, oid: str) -> None:
+        self._exec("DELETE FROM sessions WHERE user_id IN (SELECT id FROM users WHERE org_id = ?)", (oid,))
+
+    def org_plan_ids(self, oid: str) -> list[str]:
+        return [r["plan_id"] for r in self._all("SELECT plan_id FROM org_plans WHERE org_id = ?", (oid,))]
+
+    def org_used_since(self, oid: str, since: float) -> int:
+        return self._one("SELECT COALESCE(SUM(prompt_tokens + completion_tokens), 0) AS n FROM usage_ledger "
+                         "WHERE org_id = ? AND ts >= ?", (oid, since))["n"]
+
+    def org_used_since_all(self, since: float) -> dict[str, int]:
+        return {r["org_id"]: r["n"] for r in self._all(
+            "SELECT org_id, SUM(prompt_tokens + completion_tokens) AS n FROM usage_ledger WHERE ts >= ? "
+            "AND org_id IS NOT NULL GROUP BY org_id", (since,))}
 
     # -- credentials at rest (secretbox.py) --------------------------------------
     def _seal(self, value: str | None) -> str | None:
@@ -477,15 +630,20 @@ class Database:
         self._exec(f"UPDATE {table} SET {cols} WHERE id = ?", (*fields.values(), id_))
 
     # -- users & sessions -----------------------------------------------------
-    USER_COLS = "id, username, display_name, role, disabled, created_at, last_login_at, plan_id, token_limit"
+    USER_COLS = ("id, username, display_name, role, disabled, created_at, last_login_at, plan_id, token_limit, org_id, "
+                 "platform_admin")
 
     def count_users(self) -> int:
         return self._one("SELECT COUNT(*) AS n FROM users")["n"]
 
-    def create_user(self, username: str, display_name: str, password_hash: str, role: str = "user") -> dict:
+    def create_user(self, username: str, display_name: str, password_hash: str, role: str = "user",
+                    org_id: str | None = None, platform_admin: bool = False) -> dict:
+        """`org_id` None: the first organisation (created if there is none yet, e.g. a fresh install's first user)."""
+        org_id = org_id or self.first_org_id() or self._create_first_org()
         uid = new_id()
-        self._exec("INSERT INTO users(id, username, display_name, password_hash, role, created_at) "
-                   "VALUES (?, ?, ?, ?, ?, ?)", (uid, username, display_name, password_hash, role, now()))
+        self._exec("INSERT INTO users(id, username, display_name, password_hash, role, created_at, org_id, platform_admin) "
+                   "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                   (uid, username, display_name, password_hash, role, now(), org_id, int(platform_admin)))
         return self.get_user(uid)
 
     def get_user(self, uid: str) -> dict | None:
@@ -515,12 +673,13 @@ class Database:
             self._c.execute("DELETE FROM users WHERE id = ?", (uid,))
         return paths
 
-    def list_users(self) -> list[dict]:
+    def list_users(self, org_id: str | None = None) -> list[dict]:
+        """Users of one organisation, or (org_id None) everyone, for platform admins."""
         return self._all(
             f"SELECT {', '.join('u.' + c for c in self.USER_COLS.split(', '))}, "
             "(SELECT COUNT(*) FROM conversations c WHERE c.user_id = u.id) AS chat_count, "
             "(SELECT MAX(s.last_seen_at) FROM sessions s WHERE s.user_id = u.id) AS last_seen_at "
-            "FROM users u ORDER BY u.created_at")
+            "FROM users u WHERE (:org IS NULL OR u.org_id = :org) ORDER BY u.created_at", {"org": org_id})
 
     def claim_orphans(self, uid: str) -> None:
         """Assign pre-auth data (created before user accounts existed) to `uid`."""
@@ -541,8 +700,8 @@ class Database:
     def session_user(self, token_hash: str) -> dict | None:
         return self._one(
             f"SELECT {', '.join('u.' + c for c in self.USER_COLS.split(', '))}, s.last_seen_at AS session_seen "
-            "FROM sessions s JOIN users u ON u.id = s.user_id "
-            "WHERE s.token_hash = ? AND s.expires_at > ? AND u.disabled = 0", (token_hash, now()))
+            "FROM sessions s JOIN users u ON u.id = s.user_id JOIN organizations o ON o.id = u.org_id "
+            "WHERE s.token_hash = ? AND s.expires_at > ? AND u.disabled = 0 AND o.status = 'active'", (token_hash, now()))
 
     def touch_session(self, token_hash: str, ttl_s: float) -> None:
         t = now()
@@ -558,13 +717,14 @@ class Database:
         self._exec("DELETE FROM sessions WHERE expires_at < ?", (now(),))
 
     # -- usage analytics ------------------------------------------------------
-    def usage(self, since: float) -> dict[str, list[dict]]:
+    def usage(self, since: float, org_id: str | None = None) -> dict[str, list[dict]]:
         """Token usage from the ledger (every model call: chat replies, titles, summaries, image descriptions, API),
         grouped several ways. "replies" counts model calls. Source "app" is everything done in the app."""
         events = ("WITH ev AS (SELECT user_id, model_id, ts, CASE WHEN source = 'api' THEN 'api' ELSE 'app' END "
-                  "AS source, prompt_tokens AS pt, completion_tokens AS ct FROM usage_ledger WHERE ts >= :since) ")
+                  "AS source, prompt_tokens AS pt, completion_tokens AS ct FROM usage_ledger WHERE ts >= :since "
+                  "AND (:org IS NULL OR org_id = :org)) ")
         tok = "COUNT(*) AS replies, SUM(pt) AS prompt_tokens, SUM(ct) AS completion_tokens"
-        q = lambda sel, rest: self._all(f"{events} SELECT {sel}, {tok} FROM ev {rest}", {"since": since})
+        q = lambda sel, rest: self._all(f"{events} SELECT {sel}, {tok} FROM ev {rest}", {"since": since, "org": org_id})
         return {
             "by_user": q("user_id", "WHERE user_id IS NOT NULL GROUP BY user_id"),
             "by_model": q("model_id", "GROUP BY model_id"),
@@ -595,14 +755,16 @@ class Database:
             f"SELECT {self._PROJECT_COLS}, "
             "(SELECT COUNT(*) FROM conversations c WHERE c.project_id = p.id AND c.user_id = :uid) AS chat_count "
             "FROM projects p JOIN users u ON u.id = p.user_id "
-            "WHERE p.user_id = :uid OR p.team_access != 'none' ORDER BY p.updated_at DESC", {"uid": uid})
+            "WHERE p.user_id = :uid OR (p.team_access != 'none' AND p.org_id = (SELECT org_id FROM users WHERE id = :uid)) "
+            "ORDER BY p.updated_at DESC", {"uid": uid})
 
     def get_project(self, pid: str, uid: str | None = None) -> dict | None:
-        """Unfiltered (uid None) or the project as visible to `uid` (owner, or shared with the team)."""
+        """Unfiltered (uid None) or the project as visible to `uid`: owned, or shared with their organisation."""
         if uid is None:
             return self._one("SELECT * FROM projects WHERE id = ?", (pid,))
         return self._one(f"SELECT {self._PROJECT_COLS} FROM projects p JOIN users u ON u.id = p.user_id "
-                         "WHERE p.id = ? AND (p.user_id = ? OR p.team_access != 'none')", (pid, uid))
+                         f"WHERE p.id = ? AND (p.user_id = ? OR (p.team_access != 'none' AND p.org_id = {self.ORG_OF}))",
+                         (pid, uid, uid))
 
     def owned_project_ids(self, uid: str) -> list[str]:
         return [r["id"] for r in self._all("SELECT id FROM projects WHERE user_id = ?", (uid,))]
@@ -611,8 +773,8 @@ class Database:
                        team_access: str = "none") -> dict:
         pid, t = new_id(), now()
         self._exec("INSERT INTO projects(id, name, description, instructions, created_at, updated_at, user_id, "
-                   "team_access) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-                   (pid, name, description, instructions, t, t, uid, team_access))
+                   f"team_access, org_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, {self.ORG_OF})",
+                   (pid, name, description, instructions, t, t, uid, team_access, uid))
         return self.get_project(pid, uid)
 
     def update_project(self, pid: str, fields: dict) -> None:
@@ -887,8 +1049,11 @@ class Database:
     def count_share_view(self, sid: str) -> None:
         self._exec("UPDATE shares SET views = views + 1 WHERE id = ?", (sid,))
 
-    def shared_attachment(self, aid: str) -> bool:
-        return self._one("SELECT 1 FROM share_attachments WHERE attachment_id = ? LIMIT 1", (aid,)) is not None
+    def shared_attachment(self, aid: str, viewer_id: str) -> bool:
+        """Shown in a chat shared by someone in the viewer's organisation (share links never cross organisations)."""
+        return self._one(f"SELECT 1 FROM share_attachments sa JOIN shares s ON s.id = sa.share_id JOIN users u ON "
+                         f"u.id = s.user_id WHERE sa.attachment_id = ? AND u.org_id = {self.ORG_OF} LIMIT 1",
+                         (aid, viewer_id)) is not None
 
     # -- workspaces -----------------------------------------------------------
     def create_workspace(self, pid: str, uid: str, name: str, repo_id: str | None, base_ref: str | None) -> dict:
@@ -1193,31 +1358,39 @@ class Database:
     # -- prompt shortcuts -----------------------------------------------------
     def list_prompts(self, uid: str) -> list[dict]:
         """Team prompts plus the user's own. A personal prompt shadows a team one with the same command."""
-        return self._all("SELECT * FROM prompts WHERE owner_id IS NULL OR owner_id = ? "
-                         "ORDER BY command, owner_id IS NULL", (uid,))
+        return self._all(f"SELECT * FROM prompts WHERE (owner_id IS NULL AND org_id = {self.ORG_OF}) OR owner_id = ? "
+                         "ORDER BY command, owner_id IS NULL", (uid, uid))
 
     def get_prompt(self, prompt_id: str, uid: str) -> dict | None:
-        return self._one("SELECT * FROM prompts WHERE id = ? AND (owner_id IS NULL OR owner_id = ?)", (prompt_id, uid))
+        return self._one(f"SELECT * FROM prompts WHERE id = ? AND ((owner_id IS NULL AND org_id = {self.ORG_OF}) "
+                         "OR owner_id = ?)", (prompt_id, uid, uid))
 
-    def prompt_command_taken(self, owner_id: str | None, command: str, exclude: str | None = None) -> bool:
-        return self._one("SELECT 1 FROM prompts WHERE owner_id IS ? AND command = ? AND id IS NOT ?",
-                         (owner_id, command, exclude)) is not None
+    def prompt_command_taken(self, owner_id: str | None, org_id: str, command: str, exclude: str | None = None) -> bool:
+        """Personal commands are unique per owner, team commands per organisation."""
+        if owner_id is None:
+            q, args = "SELECT 1 FROM prompts WHERE owner_id IS NULL AND org_id = ? AND command = ? AND id IS NOT ?", \
+                (org_id, command, exclude)
+        else:
+            q, args = "SELECT 1 FROM prompts WHERE owner_id = ? AND command = ? AND id IS NOT ?", (owner_id, command, exclude)
+        return self._one(q, args) is not None
 
-    def create_prompt(self, owner_id: str | None, command: str, title: str, description: str, body: str) -> dict:
+    def create_prompt(self, owner_id: str | None, org_id: str, command: str, title: str, description: str,
+                      body: str) -> dict:
         pid, t = new_id(), now()
-        self._exec("INSERT INTO prompts(id, owner_id, command, title, description, body, created_at, updated_at) "
-                   "VALUES (?, ?, ?, ?, ?, ?, ?, ?)", (pid, owner_id, command, title, description, body, t, t))
+        self._exec("INSERT INTO prompts(id, owner_id, org_id, command, title, description, body, created_at, updated_at) "
+                   "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)", (pid, owner_id, org_id, command, title, description, body, t, t))
         return self._one("SELECT * FROM prompts WHERE id = ?", (pid,))
 
     def update_prompt(self, prompt_id: str, fields: dict) -> dict:
         self._update("prompts", prompt_id, {**fields, "updated_at": now()})
         return self._one("SELECT * FROM prompts WHERE id = ?", (prompt_id,))
 
-    def seed_team_prompt(self, command: str, title: str, description: str, body: str) -> None:
-        """Insert unless the command exists. Safe when several server processes start at once."""
+    def seed_team_prompt(self, org_id: str, command: str, title: str, description: str, body: str) -> None:
+        """Insert unless the organisation has the command. Safe when several server processes start at once."""
         t = now()
-        self._exec("INSERT OR IGNORE INTO prompts(id, owner_id, command, title, description, body, created_at, "
-                   "updated_at) VALUES (?, NULL, ?, ?, ?, ?, ?, ?)", (new_id(), command, title, description, body, t, t))
+        self._exec("INSERT OR IGNORE INTO prompts(id, owner_id, org_id, command, title, description, body, created_at, "
+                   "updated_at) VALUES (?, NULL, ?, ?, ?, ?, ?, ?, ?)",
+                   (new_id(), org_id, command, title, description, body, t, t))
 
     def delete_prompt(self, prompt_id: str) -> None:
         self._exec("DELETE FROM prompts WHERE id = ?", (prompt_id,))
@@ -1225,25 +1398,28 @@ class Database:
     # -- skills ---------------------------------------------------------------
     def list_skills(self, uid: str) -> list[dict]:
         """Team skills plus the user's own."""
-        return self._all("SELECT * FROM skills WHERE owner_id IS NULL OR owner_id = ? ORDER BY name, owner_id IS NULL",
-                         (uid,))
+        return self._all(f"SELECT * FROM skills WHERE (owner_id IS NULL AND org_id = {self.ORG_OF}) OR owner_id = ? "
+                         "ORDER BY name, owner_id IS NULL", (uid, uid))
 
     def get_skill(self, skill_id: str, uid: str) -> dict | None:
-        return self._one("SELECT * FROM skills WHERE id = ? AND (owner_id IS NULL OR owner_id = ?)", (skill_id, uid))
+        return self._one(f"SELECT * FROM skills WHERE id = ? AND ((owner_id IS NULL AND org_id = {self.ORG_OF}) "
+                         "OR owner_id = ?)", (skill_id, uid, uid))
 
-    def skill_name_taken(self, owner_id: str | None, name: str, exclude: str | None = None) -> bool:
-        """Names are unique per owner, and a personal skill may not reuse a team skill's name (or vice versa)."""
+    def skill_name_taken(self, owner_id: str | None, org_id: str, name: str, exclude: str | None = None) -> bool:
+        """Within an organisation, a team skill's name is unique and no personal skill may reuse it (or vice versa)."""
         if owner_id is None:
-            q, args = "SELECT 1 FROM skills WHERE name = ? AND id IS NOT ?", (name, exclude)
+            q, args = "SELECT 1 FROM skills WHERE name = ? AND id IS NOT ? AND org_id = ?", (name, exclude, org_id)
         else:
-            q, args = ("SELECT 1 FROM skills WHERE name = ? AND id IS NOT ? AND (owner_id IS NULL OR owner_id = ?)",
-                       (name, exclude, owner_id))
+            q = ("SELECT 1 FROM skills WHERE name = ? AND id IS NOT ? AND (owner_id = ? OR "
+                 "(owner_id IS NULL AND org_id = ?))")
+            args = (name, exclude, owner_id, org_id)
         return self._one(q, args) is not None
 
-    def create_skill(self, owner_id: str | None, name: str, title: str, description: str, body: str) -> dict:
+    def create_skill(self, owner_id: str | None, org_id: str, name: str, title: str, description: str,
+                     body: str) -> dict:
         sid, t = new_id(), now()
-        self._exec("INSERT INTO skills(id, owner_id, name, title, description, body, created_at, updated_at) "
-                   "VALUES (?, ?, ?, ?, ?, ?, ?, ?)", (sid, owner_id, name, title, description, body, t, t))
+        self._exec("INSERT INTO skills(id, owner_id, org_id, name, title, description, body, created_at, updated_at) "
+                   "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)", (sid, owner_id, org_id, name, title, description, body, t, t))
         return self._one("SELECT * FROM skills WHERE id = ?", (sid,))
 
     def update_skill(self, skill_id: str, fields: dict) -> dict:
@@ -1254,12 +1430,15 @@ class Database:
         self._exec("DELETE FROM skills WHERE id = ?", (skill_id,))
 
     # -- MCP servers ------------------------------------------------------------
-    def list_mcp_servers(self, enabled_only: bool = False) -> list[dict]:
+    def list_mcp_servers(self, org_id: str | None = None, enabled_only: bool = False) -> list[dict]:
+        """One organisation's connectors, or (org_id None) all of them (health report, maintenance)."""
         return [self._open_mcp(r) for r in self._all(
-            "SELECT * FROM mcp_servers" + (" WHERE enabled = 1" if enabled_only else "") + " ORDER BY label")]
+            "SELECT * FROM mcp_servers WHERE (:org IS NULL OR org_id = :org)" + (" AND enabled = 1" if enabled_only else "")
+            + " ORDER BY label", {"org": org_id})]
 
-    def get_mcp_server(self, sid: str) -> dict | None:
-        return self._open_mcp(self._one("SELECT * FROM mcp_servers WHERE id = ?", (sid,)))
+    def get_mcp_server(self, sid: str, org_id: str | None = None) -> dict | None:
+        return self._open_mcp(self._one("SELECT * FROM mcp_servers WHERE id = ? AND (? IS NULL OR org_id = ?)",
+                                        (sid, org_id, org_id)))
 
     def mcp_name_taken(self, name: str, exclude: str | None = None) -> bool:
         return self._one("SELECT 1 FROM mcp_servers WHERE name = ? AND id IS NOT ?", (name, exclude)) is not None
@@ -1284,9 +1463,9 @@ class Database:
 
     # -- token accounting & plans (usage.py) ----------------------------------------
     def add_usage(self, row: dict) -> None:
-        self._exec("INSERT INTO usage_ledger(ts, user_id, source, model_id, prompt_tokens, completion_tokens, "
-                   "estimated, ref) VALUES (:ts, :user_id, :source, :model_id, :prompt_tokens, :completion_tokens, "
-                   ":estimated, :ref)", row)
+        self._exec("INSERT INTO usage_ledger(ts, user_id, org_id, source, model_id, prompt_tokens, completion_tokens, "
+                   "estimated, ref) VALUES (:ts, :user_id, (SELECT org_id FROM users WHERE id = :user_id), :source, "
+                   ":model_id, :prompt_tokens, :completion_tokens, :estimated, :ref)", row)
 
     def used_since(self, uid: str, since: float) -> int:
         return self._one("SELECT COALESCE(SUM(prompt_tokens + completion_tokens), 0) AS n FROM usage_ledger "
@@ -1324,10 +1503,19 @@ class Database:
                 self._c.execute("ROLLBACK")
                 raise
 
-    def list_plans(self) -> list[dict]:
-        return self._all("SELECT p.*, (SELECT COUNT(*) FROM users u WHERE u.plan_id = p.id OR "
-                         "(u.plan_id IS NULL AND p.is_default = 1)) AS users FROM plans p "
-                         "ORDER BY p.monthly_tokens IS NULL, p.monthly_tokens, p.name")
+    def list_plans(self, org_id: str | None = None) -> list[dict]:
+        """The platform catalogue (org_id None, with users across all organisations), or the plans an organisation
+        may assign, with its own user counts and whether it is that organisation's default."""
+        if org_id is None:
+            return self._all("SELECT p.*, (SELECT COUNT(*) FROM users u JOIN organizations o ON o.id = u.org_id "
+                             "WHERE u.plan_id = p.id OR (u.plan_id IS NULL AND o.default_plan_id = p.id)) AS users, "
+                             "(SELECT COUNT(*) FROM org_plans op WHERE op.plan_id = p.id) AS orgs FROM plans p "
+                             "ORDER BY p.monthly_tokens IS NULL, p.monthly_tokens, p.name")
+        return self._all("SELECT p.*, (o.default_plan_id = p.id) AS org_default, (SELECT COUNT(*) FROM users u WHERE "
+                         "u.org_id = :org AND (u.plan_id = p.id OR (u.plan_id IS NULL AND o.default_plan_id = p.id))) "
+                         "AS users FROM plans p JOIN org_plans op ON op.plan_id = p.id AND op.org_id = :org "
+                         "JOIN organizations o ON o.id = :org "
+                         "ORDER BY p.monthly_tokens IS NULL, p.monthly_tokens, p.name", {"org": org_id})
 
     def get_plan(self, pid: str | None) -> dict | None:
         return self._one("SELECT * FROM plans WHERE id = ?", (pid,)) if pid else None
@@ -1373,15 +1561,33 @@ class Database:
         return self.get_plan(pid)
 
     def delete_plan(self, pid: str) -> None:
-        """Users on the plan fall back to the default plan (plan_id is set NULL by the foreign key)."""
-        self._exec("DELETE FROM plans WHERE id = ? AND is_default = 0", (pid,))
+        """Users on the plan fall back to their organisation's default plan (plan_id is set NULL by the foreign key);
+        an organisation whose default it was gets the platform default plan, which it may then assign."""
+        with self._lock:
+            self._c.execute("BEGIN")
+            try:
+                if self._c.execute("DELETE FROM plans WHERE id = ? AND is_default = 0", (pid,)).rowcount:
+                    self._c.execute("INSERT OR IGNORE INTO org_plans(org_id, plan_id) SELECT o.id, p.id FROM "
+                                    "organizations o, plans p WHERE o.default_plan_id IS NULL AND p.is_default = 1")
+                    self._c.execute("UPDATE organizations SET default_plan_id = (SELECT id FROM plans WHERE "
+                                    "is_default = 1) WHERE default_plan_id IS NULL")
+                self._c.execute("COMMIT")
+            except BaseException:
+                self._c.execute("ROLLBACK")
+                raise
 
     def seed_default_plan(self) -> None:
-        """First start with caps: one unlimited default plan, so nothing changes until admins set limits."""
+        """First start with caps: one unlimited default plan, so nothing changes until limits are set. An
+        organisation without plans (a fresh install's first one) is given the default plan."""
         t = now()
         self._exec("INSERT INTO plans(id, name, description, monthly_tokens, is_default, created_at, updated_at) "
                    "SELECT ?, 'Unlimited', 'No monthly limit', NULL, 1, ?, ? "
                    "WHERE NOT EXISTS (SELECT 1 FROM plans)", (new_id(), t, t))
+        with self._lock:
+            self._c.execute("INSERT OR IGNORE INTO org_plans(org_id, plan_id) SELECT o.id, p.id FROM organizations o, "
+                            "plans p WHERE p.is_default = 1 AND NOT EXISTS (SELECT 1 FROM org_plans x WHERE x.org_id = o.id)")
+            self._c.execute("UPDATE organizations SET default_plan_id = (SELECT id FROM plans WHERE is_default = 1) "
+                            "WHERE default_plan_id IS NULL")
 
     def add_grant(self, uid: str, period: str, tokens: int, note: str, granted_by: str) -> None:
         self._exec("INSERT INTO token_grants(user_id, period, tokens, note, granted_by, at) VALUES (?, ?, ?, ?, ?, ?)",
@@ -1401,8 +1607,11 @@ class Database:
         self._exec(f"INSERT INTO audit_log({', '.join(row)}) VALUES ({', '.join('?' * len(row))})", tuple(row.values()))
 
     def list_audit(self, *, limit: int = 100, before: int | None = None, category: str | None = None,
-                   q: str | None = None) -> list[dict]:
+                   q: str | None = None, org_id: str | None = None, everything: bool = False) -> list[dict]:
+        """One organisation's entries, or (everything, platform admins) all of them including platform-level ones."""
         where, args = [], []
+        if not everything:
+            where.append("org_id = ?"); args.append(org_id)
         if before:
             where.append("id < ?"); args.append(before)
         if category:
@@ -1431,30 +1640,35 @@ class Database:
                    (kid, uid, name, prefix, key_hash, now()))
         return self._one(f"SELECT {self.KEY_COLS} FROM api_keys WHERE id = ?", (kid,))
 
-    def list_api_keys(self, uid: str | None = None) -> list[dict]:
-        """One user's keys, or (uid None) every key with its owner, for admins."""
+    def list_api_keys(self, uid: str | None = None, org_id: str | None = None) -> list[dict]:
+        """One user's keys, or (uid None) every key of an organisation with its owner, for its admins."""
         if uid is not None:
             return self._all(f"SELECT {self.KEY_COLS} FROM api_keys WHERE user_id = ? ORDER BY revoked_at IS NOT NULL, "
                              "created_at DESC", (uid,))
         return self._all(f"SELECT {', '.join('k.' + c for c in self.KEY_COLS.split(', '))}, u.display_name, u.username "
-                         "FROM api_keys k JOIN users u ON u.id = k.user_id "
-                         "ORDER BY k.revoked_at IS NOT NULL, k.last_used_at DESC")
+                         "FROM api_keys k JOIN users u ON u.id = k.user_id WHERE u.org_id = ? "
+                         "ORDER BY k.revoked_at IS NOT NULL, k.last_used_at DESC", (org_id,))
 
     def count_active_keys(self, uid: str) -> int:
         return self._one("SELECT COUNT(*) AS n FROM api_keys WHERE user_id = ? AND revoked_at IS NULL", (uid,))["n"]
 
-    def revoke_api_key(self, kid: str, uid: str | None = None) -> bool:
+    def revoke_api_key(self, kid: str, uid: str | None = None, org_id: str | None = None) -> bool:
+        """Revoke a user's own key (uid) or, for an admin, any key in their organisation (org_id)."""
         sql, args = "UPDATE api_keys SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL", (now(), kid)
         if uid is not None:
             sql, args = sql + " AND user_id = ?", (*args, uid)
+        elif org_id is not None:
+            sql, args = sql + " AND user_id IN (SELECT id FROM users WHERE org_id = ?)", (*args, org_id)
+        else:
+            raise ValueError("revoke_api_key needs uid or org_id")
         return self._exec(sql, args) > 0
 
     def api_key_user(self, key_hash: str) -> dict | None:
         """The active key and its (enabled) owner, or None."""
         return self._one(
-            "SELECT k.id AS key_id, k.last_used_at, u.id, u.username, u.display_name, u.role "
-            "FROM api_keys k JOIN users u ON u.id = k.user_id "
-            "WHERE k.key_hash = ? AND k.revoked_at IS NULL AND u.disabled = 0", (key_hash,))
+            "SELECT k.id AS key_id, k.last_used_at, u.id, u.username, u.display_name, u.role, u.org_id "
+            "FROM api_keys k JOIN users u ON u.id = k.user_id JOIN organizations o ON o.id = u.org_id "
+            "WHERE k.key_hash = ? AND k.revoked_at IS NULL AND u.disabled = 0 AND o.status = 'active'", (key_hash,))
 
     def touch_api_key(self, kid: str) -> None:
         self._exec("UPDATE api_keys SET last_used_at = ? WHERE id = ?", (now(), kid))
